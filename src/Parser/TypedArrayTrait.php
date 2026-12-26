@@ -44,6 +44,9 @@ trait TypedArrayTrait
             if (!$arg instanceof Node\Arg || $arg->name !== null || $arg->unpack || $arg->byRef) {
                 $this->fatalError($arg, 'Typed arrays require positional type arguments');
             }
+            if (($storage = $this->stdFixedWidthType($arg->value)) !== null) {
+                $this->fatalError($arg, "std::{$kind} does not support fixed-width type {$storage}");
+            }
         }
         $key = $kind === 'list' ? Type::INT : $this->parseStdMapKeyType($args[0]->value, 'std::dict');
         $value = $this->parseStdValueTypeInfo($args[$count - 1]->value, 'std::' . $kind);

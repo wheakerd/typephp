@@ -1599,7 +1599,7 @@ trait PropertyAccessTrait
         return $expr->getAttribute(self::ATTR_PROPERTY_FETCH_UPDATE, false) === true;
     }
 
-    protected function parsePropertyFetch(Expr\PropertyFetch $expr): string
+    protected function parsePropertyFetch(Expr\PropertyFetch $expr, ?string $targetStorage = null): string
     {
         $expr->setAttribute(self::ATTR_LOWERED_TYPE, null);
         if ($this->containsNullsafeChain($expr->var)) {
@@ -1646,7 +1646,7 @@ trait PropertyAccessTrait
             $this->setNativePropertyValueSource($expr, self::NATIVE_PROPERTY_VALUE_VAR);
             $field = $this->getNativeObjectMemberReceiver($objectName)
                 . $this->getNativeObjectPropertyCppName($resolution->propertyDef, $resolution->classDef);
-            return $this->isPropertyFetchUpdate($expr)
+            return $this->isPropertyFetchUpdate($expr) || $targetStorage === $resolution->propertyDef->nativeStorageType
                 ? $field
                 : $this->promoteNativeObjectPropertyValue($resolution->propertyDef, $field);
         }
@@ -1669,7 +1669,7 @@ trait PropertyAccessTrait
             $this->setNativePropertyValueSource($expr, self::NATIVE_PROPERTY_VALUE_VAR);
             $field = $this->getNativeObjectMemberReceiver($objectName)
                 . $this->getNativeObjectPropertyCppName($resolution->propertyDef, $resolution->classDef);
-            return $this->isPropertyFetchUpdate($expr)
+            return $this->isPropertyFetchUpdate($expr) || $targetStorage === $resolution->propertyDef->nativeStorageType
                 ? $field
                 : $this->promoteNativeObjectPropertyValue($resolution->propertyDef, $field);
         }

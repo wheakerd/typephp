@@ -321,6 +321,47 @@ $map = std::orderedMap<string, User>();
 
 Class-typed containers check the object type at write time to prevent mixing in incorrect objects.
 
+## Fixed-width integers and float32
+
+If sensor IDs range from 0 to 65535, you can store them as `uint16`. Use `float32` for temperatures when single precision is sufficient.
+
+```php
+#[Native]
+class Reading
+{
+    public uint16 $sensor;
+    public float32 $temperature;
+}
+
+function main(): void
+{
+    $r = new Reading();
+    $r->sensor = 7;
+    $r->temperature = 23.5;
+
+    $latest = std::map<uint16, float32>();
+    $latest[$r->sensor] = $r->temperature;
+    $latest[8] = 21;
+    var_dump($latest[7], $latest[8]);
+}
+```
+
+This prints `float(23.5)` and `float(21)`. The first write uses the matching Native fields directly. The second converts the integer key `8` to `uint16` and the integer value `21` to `float32`.
+
+| Type | Map and OrderedMap keys | Array, Vector, Map and OrderedMap values | PHP expression type |
+| --- | --- | --- | --- |
+| `int8`, `int16`, `int32` | Yes | Yes | `int` |
+| `uint8`, `uint16`, `uint32`, `uint64` | Yes | Yes | `int` |
+| `float32` | No | Yes | `float` |
+
+These types are available only in the C++ containers above and on [Native properties](NATIVE_CLASS_OBJECT.md), including promoted constructor properties. They are invalid in `std::list`, `std::dict`, ordinary class properties, standalone parameter and return types, and callback signatures. You can pass or return a whole container with an exact type match. For example, a function expecting `std::vector<int>` cannot accept `std::vector<uint8>`.
+
+Writes check the PHP value type before converting to the destination storage type. A Native field can skip conversion only when its storage type matches exactly, including signedness. Lookups, updates and deletions use the same key conversion. When you pass an element to the Zend VM or convert a container to a PHP array, fixed-width integer keys and values become PHP `int` values and `float32` becomes PHP `float`.
+
+> **You are responsible for range, signedness and precision.** Assignments, copies and array imports do not check for lossless conversion. Integers can overflow, lose high bits or change sign. Reading a `uint64` above `PHP_INT_MAX` can produce a negative number. A `float32` can overflow or lose precision. For example, `16777217.0` can round to `16777216.0`. Converting back to `float` cannot recover the lost precision.
+>
+> Distinct keys can also become equal after conversion. In `std::map<uint8, int>`, both `1` and `257` become key `1`, so the later write overwrites the previous value.
+
 ## Conversion with PHP Array
 
 When a std container is assigned to an ordinary variable, it is automatically converted to a PHP Array:
