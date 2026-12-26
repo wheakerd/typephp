@@ -94,12 +94,14 @@ final class HotPathValueStorageTest extends BaseTest
 
     public function testStringAndArrayCallStorageFollowsCppAbi(): void
     {
-        foreach (['storedSubstring', 'useNativeString'] as $name) {
-            $body = $this->body($name);
-            self::assertMatchesRegularExpression('/php::Str tmp_var_\d+;/', $body);
-            self::assertStringNotContainsString('php::Var tmp_var_', $body);
-            self::assertStringNotContainsString('php::toString(', $body);
-        }
+        $slice = $this->body('storedSubstring');
+        self::assertStringContainsString('php::detail::substringSpan(', $slice);
+        self::assertStringNotContainsString('php::fn::substr(', $slice);
+        self::assertDoesNotMatchRegularExpression('/php::(?:Str|Var) tmp_var_/', $slice);
+        $body = $this->body('useNativeString');
+        self::assertMatchesRegularExpression('/php::Str tmp_var_\d+;/', $body);
+        self::assertStringNotContainsString('php::Var tmp_var_', $body);
+        self::assertStringNotContainsString('php::toString(', $body);
         $array = $this->body('storedArray');
         self::assertMatchesRegularExpression('/php::Array tmp_var_\d+ = /', $array);
         self::assertStringContainsString('php::Array::emptyValue()', $array);

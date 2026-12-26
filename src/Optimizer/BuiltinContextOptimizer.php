@@ -1910,8 +1910,70 @@ trait BuiltinContextOptimizer
         return $operand === '' ? null : 'typephp_mixed_strlen(' . $resolver . ', ' . $operand . ')';
     }
 
+    /** Consume byte lengths without allocating the transformed string. */
+    private function transformedStringLength(Expr\FuncCall $call): ?string
+    {
+        if ($this->isNanoMode() || !$call->name instanceof Node\Name) {
+            return null;
+        }
+        $name = $this->resolveStaticFunctionCallTarget($call->name)['lower'];
+        $slice = $name === 'substr';
+        if (!in_array($name, ['substr', 'strtolower', 'strtoupper', 'trim', 'ltrim', 'rtrim'], true)
+            || !$this->isContextBuiltinCall($call, $name, $slice ? 2 : 1, $slice ? 3 : 1)) {
+            return null;
+        }
+        $source = $call->args[0]->value;
+        if ($this->context->getMaterializedExpression($source) !== null) {
+            return null;
+        }
+        $bounds = array_slice($call->args, 1);
+        foreach ($bounds as $arg) {
+            if (!$this->isStableStringOffset($arg->value, $source)) {
+                return null;
+            }
+        }
+        $native = $source instanceof Expr\Variable && $this->isPureCompositionValue($source, Type::STR);
+        $trim = match ($name) {
+            'ltrim' => 1, 'rtrim' => 2, 'trim' => 3, default => 0,
+        };
+        if ($native && $trim) {
+            return null; // genTrimConsumer already handles native strings and masks.
+        }
+        $input = $native ? $this->parseExpr($source) : $this->mixedReadValue($source);
+        if ($input === null) {
+            return null;
+        }
+        $args = [];
+        foreach ($bounds as $arg) {
+            $args[] = $this->parseExpr($arg->value);
+        }
+        // PHP's ASCII case conversions preserve byte length. Reuse the
+        // runtime's exact slice and whitespace rules for the other operations.
+        $string = $native ? $input . '.str()' : 'Z_STR_P(value.unwrap_ptr())';
+        $length = match (true) {
+            $slice => 'php::detail::substringSpan(' . $string . ', ' . ($native ? $args[0] : 'offset')
+                . ', std::optional<php::Int>{' . ($native ? ($args[1] ?? '') : 'size...') . '}).length',
+            $trim !== 0 => 'php::detail::trimSpan({ZSTR_VAL(' . $string . '), ZSTR_LEN(' . $string . ')}, '
+                . $trim . ', php::detail::defaultTrimByte).length',
+            default => 'ZSTR_LEN(' . $string . ')',
+        };
+        if ($native) {
+            return 'static_cast<php::Int>(' . $length . ')';
+        }
+        // Bind a field read once. A non-string must still call the inner
+        // builtin with its original arity for coercion and diagnostics.
+        $parameters = $slice ? ', php::Int offset, auto... size' : '';
+        $fallback = 'typephp_string_fallback(' . $this->builtinResolver($name) . ', value'
+            . ($slice ? ', offset, size...' : '') . ').length()';
+        return '[](const php::Var &value' . $parameters . ') -> php::Int { return EXPECTED(value.isString()) ? '
+            . $length . ' : ' . $fallback . '; }(' . implode(', ', [$input, ...$args]) . ')';
+    }
+
     private function builtinResultLength(Expr\FuncCall $value): ?string
     {
+        if (($length = $this->transformedStringLength($value)) !== null) {
+            return $length;
+        }
         if (!$this->isNanoMode() && ($this->isContextBuiltinCall($value, 'implode', 2, 2)
                 || $this->isContextBuiltinCall($value, 'join', 2, 2))
             && $this->isStableStringSelection($glue = $value->args[0]->value)

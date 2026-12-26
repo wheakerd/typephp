@@ -58,6 +58,10 @@ content hashes so changes to those inputs remain visible.
   and rejected substring/hex prototypes.
 - `array-capacity/` measures append-count predictions for simple array builders,
   including resize counts, conservative eligibility and before/after/Zend data.
+- [array-hotpaths/](array-hotpaths/README.md) compares indexed rows, counters,
+  boundary keys and string lengths with Zend PHP and checks a 1.30x time limit.
+- [row-batches/](row-batches/README.md) checks the same limit for 24 foreach
+  loops covering row arithmetic, grouping, indexing and string processing.
 
 `opcode-workers/` records end-to-end opcode worker measurements and a reproducible
 comparison with the previous per-file process model.

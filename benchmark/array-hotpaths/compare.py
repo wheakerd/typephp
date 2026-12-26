@@ -1,0 +1,71 @@
+"""Compare two compiled workloads with Zend PHP on the same host."""
+
+import argparse
+import statistics
+import subprocess
+from collections import defaultdict
+from pathlib import Path
+
+
+def run(command, iterations):
+    output = subprocess.check_output([*command, str(iterations)], text=True)
+    samples = {}
+    for line in output.splitlines():
+        case, checksum, ns = line.split()
+        if case in samples or int(ns) <= 0:
+            raise ValueError(f"Invalid sample: {line}")
+        samples[case] = (int(checksum), int(ns))
+    if len(samples) != 24:
+        raise ValueError(f"Expected 24 cases, got {len(samples)}")
+    return samples
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
+    parser.add_argument("--php", default="php")
+    parser.add_argument("--workload", choices=("array-hotpaths", "row-batches"), default="array-hotpaths")
+    parser.add_argument("--iterations", type=int)
+    parser.add_argument("--rounds", type=int, default=9)
+    args = parser.parse_args()
+    driver = Path(__file__).resolve().parents[1] / args.workload / "run.php"
+    if args.iterations is None:
+        args.iterations = 15_625 if args.workload == "row-batches" else 1_000_000
+    if args.iterations < 1 or args.rounds < 1:
+        parser.error("rounds and iterations must be positive")
+
+    commands = {
+        "before": [args.before.resolve()],
+        "after": [args.after.resolve()],
+        "zend": [args.php, "-n", "-d", "opcache.enable_cli=1", "-d", "opcache.jit_buffer_size=0",
+                 "-d", "opcache.file_update_protection=0", driver],
+    }
+    engines = list(commands)
+    times = defaultdict(lambda: defaultdict(list))
+    reference = None
+    for index in range(args.rounds):
+        start = index % len(engines)
+        for engine in engines[start:] + engines[:start]:
+            samples = run(commands[engine], args.iterations)
+            checks = {case: value for case, (value, _) in samples.items()}
+            if reference is None:
+                reference = checks
+            elif checks != reference:
+                raise ValueError(f"{engine} round {index + 1} differs: {checks.items() ^ reference.items()}")
+            for case, (_, ns) in samples.items():
+                times[case][engine].append(ns)
+
+    print(f"{'case':<12} {'before ms':>10} {'after ms':>10} {'Zend ms':>10} {'before/Zend':>12} {'after/Zend':>12}")
+    failed = []
+    for case, results in times.items():
+        before, after, zend = (statistics.median(results[key]) / 1e6 for key in engines)
+        print(f"{case:<12} {before:10.2f} {after:10.2f} {zend:10.2f} {before/zend:12.3f} {after/zend:12.3f}")
+        if after > 1.30 * zend:
+            failed.append(case)
+    if failed:
+        raise SystemExit(f"Above 1.30x Zend: {', '.join(failed)}")
+
+
+if __name__ == "__main__":
+    main()

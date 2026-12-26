@@ -37,13 +37,18 @@ trait ArrayExpressionTrait
             || ($type === Type::INT && $this->usesNativeScalarStorage($type)) ? $type : null;
     }
 
+    // The key must not move a conversion, diagnostic or callback across a lookup.
+    private function isComputedArrayIndex(?Expr $key): bool
+    {
+        return $key instanceof Expr\BinaryOp && !$this->isWasiTarget() && !$this->bigintTypes && !$this->decimalTypes
+            && $this->usesNativeScalarStorage(Type::INT) && $this->isPureNativeIntegerExpression($key);
+    }
+
     /** @return array{string, string, bool}|null */
     protected function getDirectArrayDimOperands(NodeAbstract $expr, bool $allowMixed = false): ?array
     {
         if (!$expr instanceof Expr\ArrayDimFetch || $expr->dim === null
             || !$this->isVarExpr($expr->var)
-            || !($this->isVarExpr($expr->dim) || $expr->dim instanceof Node\Scalar\Int_
-                || $expr->dim instanceof Node\Scalar\String_)
             || $this->getTypedArrayAccessDefinition($expr) !== null) {
             return null;
         }
@@ -51,6 +56,13 @@ trait ArrayExpressionTrait
         if ($this->getDirectArrayOperandType($expr->var, $array) !== Type::ARRAY
             && !($allowMixed && $this->isPlainMixedLocal($expr->var, $array))
         ) {
+            return null;
+        }
+        if ($this->isComputedArrayIndex($expr->dim)) {
+            return [$array, $this->parseExpr($expr->dim), false];
+        }
+        if (!$this->isVarExpr($expr->dim) && !$expr->dim instanceof Node\Scalar\Int_
+            && !$expr->dim instanceof Node\Scalar\String_) {
             return null;
         }
         $key = $this->parseIdentifier($expr->dim);
@@ -85,7 +97,7 @@ trait ArrayExpressionTrait
         return $this->mixedDimensionReadArguments($expr);
     }
 
-    /** Only local reads and scalar literals can be passed without changing evaluation order. */
+    /** Only pass stable keys, including pure integer expressions on native arrays. */
     private function mixedDimensionReadArguments(
         Expr\ArrayDimFetch $expr,
         bool $exactStringKey = false,
@@ -98,7 +110,8 @@ trait ArrayExpressionTrait
                 || $this->context->getMaterializedExpression($dim) !== null) {
                 return null;
             }
-        } elseif (!$dim instanceof Node\Scalar\String_ && !$dim instanceof Node\Scalar\Int_) {
+        } elseif (!$dim instanceof Node\Scalar\String_ && !$dim instanceof Node\Scalar\Int_
+            && !($allowArray && $dim instanceof Expr\BinaryOp)) {
             return null;
         }
         if (!$expr->var instanceof Expr\Variable || !is_string($expr->var->name)
@@ -113,6 +126,10 @@ trait ArrayExpressionTrait
         if ($this->context->getConstantLiteral($base) !== null
             || $this->context->getMaterializedExpression($expr->var) !== null) {
             return null;
+        }
+        if ($dim instanceof Expr\BinaryOp) {
+            return $this->getDirectArrayOperandType($expr->var, $base) === Type::ARRAY && $this->isComputedArrayIndex($dim)
+                ? $base . ', ' . $this->parseExpr($dim) : null;
         }
         $key = $this->parseIdentifier($dim);
         // Only consumers with an item() fallback can accept the original mixed offset.
@@ -168,6 +185,9 @@ trait ArrayExpressionTrait
     {
         if ($this->isWasiTarget() || !$expr instanceof Expr\ArrayDimFetch) {
             return null;
+        }
+        if ($expr->dim instanceof Expr\BinaryOp) {
+            return $this->mixedDimensionReadArguments($expr, allowArray: true);
         }
         // With a single direct array receiver only the key can invoke user
         // code. Snapshot the property once, even on a probe miss.
@@ -543,7 +563,11 @@ trait ArrayExpressionTrait
             $keys[$item->key->value] = true;
             $exactKeys = $exactKeys && $this->isExactStringKey($item->key);
         }
-        $reads = $captureStringValues ? $this->arrayLiteralFieldReads($items) : [];
+        // A packed initializer also evaluates left to right. The field
+        // helpers already own each read before the next one can run PHP.
+        $packedFields = !$hasKey && $lastEffect > 0 && !$this->loweringLiteralArrayTemplate
+            && !$this->isWasiTarget() && count($items) <= 16;
+        $reads = $captureStringValues || $packedFields ? $this->arrayLiteralFieldReads($items) : [];
         $keyBindings = [];
         $list = $this->withIndentedBlock(function () use ($items, $captureStringValues, $reads, $lastEffect, &$keyBindings): array {
             $list = [];
@@ -585,6 +609,10 @@ trait ArrayExpressionTrait
             $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
             $node->setAttribute(self::ATTR_OWNED_RESULT, true);
             return $this->formatCapturedStringArray($keyBindings, $list, $exactKeys);
+        }
+        if ($packedFields && $reads) {
+            $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
+            $node->setAttribute(self::ATTR_OWNED_RESULT, true);
         }
         return Type::ARRAY . '{' . PHP_EOL .
             implode(', ' . PHP_EOL, $list) . PHP_EOL .

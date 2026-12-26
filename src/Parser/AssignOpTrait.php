@@ -77,7 +77,8 @@ trait AssignOpTrait
             && $this->getDirectArrayOperandType($left->var, $array) === Type::ARRAY
             && $this->getTypedArrayAccessDefinition($left) === null;
         $computedKey = $left->dim !== null && $this->shouldMaterializeOrderedOperand($left->dim);
-        if ($computedKey || ($consume && ($this->isMixedFieldRead($right) || $this->isNestedFieldRead($right)))) {
+        if ($computedKey || ($consume && ($this->isMixedFieldRead($right) || $this->isNestedFieldRead($right)
+            || ($left->dim !== null && $this->isDimArithmetic($right))))) {
             return $this->parseArrayDimAssignment($left, $right, null, $consume);
         }
         $value = $this->parseExprAsValue($right);
@@ -1087,8 +1088,11 @@ trait AssignOpTrait
             if (($args = $this->propertyProbeArguments($right)) !== null) {
                 return 'typephp_assign_field(' . $var . ', typephp_copy_property(' . $args . '))';
             }
-            if ($right instanceof Expr\ArrayDimFetch
-                && ($args = $this->mixedDimensionReadArguments($right, allowMixedKey: true)) !== null) {
+            // Preserve the exact string-key lookup for known arrays.
+            if ($right instanceof Expr\ArrayDimFetch && $right->dim !== null
+                && ($args = $this->mixedDimensionReadArguments(
+                    $right, allowMixedKey: true, allowArray: !$this->isExactStringKey($right->dim),
+                )) !== null) {
                 return 'typephp_read_dim_into(' . $var . ', ' . $args . ')';
             }
         }
@@ -1542,7 +1546,10 @@ trait AssignOpTrait
             && !$this->canUpdateKnownArraySlotInPlace($node, $op)
         ) {
             $base = $node->var->var;
-            $consume = $op === '.=' && $node->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
+            $counter = ($op === '+=' || $op === '-=') && $this->usesNativeScalarStorage(Type::INT)
+                && !$this->bigintTypes && !$this->decimalTypes
+                && ($node->var->dim instanceof Expr\ArrayDimFetch || $node->expr instanceof Expr\ArrayDimFetch);
+            $consume = ($op === '.=' || $counter) && $node->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
                 && !$this->isWasiTarget() && $base instanceof Variable && is_string($base->name)
                 && !$this->isSuperGlobal($base->name)
                 && $this->getDirectArrayOperandType($base, $this->parseIdentifier($base)) === Type::ARRAY;
@@ -2259,8 +2266,8 @@ trait AssignOpTrait
         return $this->parseAssignOp($expr, '.=');
     }
 
-    /** @return array{string, string, string}|null Probe operands, operation and literal defaults. */
-    private function integerDimensionTerm(Expr $term): ?array
+    /** @return array{string, string, string}|null Read-only probe, operation and literal defaults. */
+    private function integerDimensionTerm(Expr $term, bool $allowMixed = false): ?array
     {
         $read = $term;
         $helper = 'typephp_integer_dim';
@@ -2294,13 +2301,21 @@ trait AssignOpTrait
             || !is_string($read->var->name) || $this->isSuperGlobal($read->var->name)
             || $this->noLiteralStrings || !$read->dim || !($read->dim instanceof Node\Scalar\Int_ || $this->isExactStringKey($read->dim))
             || $this->context->getMaterializedExpression($read) !== null
-            || ($args = $this->getDirectArrayDimOperands($read)) === null
+            || $this->context->getMaterializedExpression($read->var) !== null
+            || $this->getLiteralArrayElement($read) !== null
+            || ($args = $this->getDirectArrayDimOperands($read, $allowMixed)) === null
             || $this->context->getConstantLiteral($args[0]) !== null) {
             return null;
         }
         [$array, $key, $literal] = $args;
         $keys[] = $literal ? $this->literalStringPointer($key) : $key;
-        return [$array . ', ' . implode(', ', array_reverse($keys)), $helper, $suffix];
+        $path = implode(', ', array_reverse($keys));
+        // A foreach value is usually a Variant. probeDim rejects non-arrays
+        // before any conversion, ArrayAccess call or diagnostic can occur.
+        $probe = $this->isPlainMixedLocal($read->var, $array)
+            ? 'php::detail::probeDim(' . $array . '.unwrap_ptr(), ' . $path . ')'
+            : 'typephp_probe_integer_dim(' . $array . ', ' . $path . ')';
+        return [$probe, $helper, $suffix];
     }
 
     /**
@@ -2347,7 +2362,7 @@ trait AssignOpTrait
                 || ($probe = $this->integerDimensionTerm($next->left)) === null) {
                 return null;
             }
-            $probes[] = '[&]() { return typephp_probe_integer_dim(' . $probe[0] . '); }';
+            $probes[] = '[&]() { return ' . $probe[0] . '; }';
             $next = $next->right;
         }
         if (!$next instanceof Node\Scalar\Int_ || !$this->isNativeIntegerValue($next)) {
@@ -2359,7 +2374,8 @@ trait AssignOpTrait
     private function tryAccumulateDimensions(Expr\AssignOp\Plus $expr): ?string
     {
         if (!$expr->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
-            || (!$expr->expr instanceof Expr\BinaryOp\Plus && !$expr->expr instanceof Expr\ArrayDimFetch
+            || (!$expr->expr instanceof Expr\BinaryOp\Plus && !$expr->expr instanceof Expr\BinaryOp\Mul
+                && !$expr->expr instanceof Expr\BinaryOp\Minus && !$expr->expr instanceof Expr\ArrayDimFetch
                 && !$expr->expr instanceof Expr\BinaryOp\Coalesce)
             || !$expr->var instanceof Variable
             || !is_string($expr->var->name) || $this->isWasiTarget() || $this->bigintTypes || $this->decimalTypes
@@ -2368,7 +2384,16 @@ trait AssignOpTrait
         }
         $terms = [];
         $next = $expr->expr;
-        while ($next instanceof Expr\BinaryOp\Plus) {
+        $operation = match (true) {
+            $next instanceof Expr\BinaryOp\Mul => 'intMulOverflow',
+            $next instanceof Expr\BinaryOp\Minus => 'intSubOverflow',
+            default => null,
+        };
+        if ($operation !== null) {
+            $terms[] = $next->right;
+            $next = $next->left;
+        }
+        while ($operation === null && $next instanceof Expr\BinaryOp\Plus) {
             $terms[] = $next->right;
             $next = $next->left;
         }
@@ -2378,7 +2403,14 @@ trait AssignOpTrait
         }
         $args = [];
         $slots = [];
+        $hasDimension = false;
         foreach (array_reverse($terms) as $term) {
+            if (count($terms) > 1 && $term instanceof Variable && is_string($term->name)
+                && $this->isPlainMixedLocal($term, $name = $this->escapeVarName($term->name))) {
+                $args[] = 'typephp_integer_dim(' . $name . '.unwrap_ptr())';
+                continue;
+            }
+            $hasDimension = true;
             if ($term instanceof Expr\BinaryOp\Coalesce && $term->right instanceof Expr\BinaryOp\Coalesce) {
                 $chain = $this->integerCoalesceChain($term);
                 if ($chain === null) {
@@ -2387,20 +2419,31 @@ trait AssignOpTrait
                 $args[] = $chain;
                 continue;
             }
-            $probe = $this->integerDimensionTerm($term);
+            $probe = $this->integerDimensionTerm($term, count($terms) > 1);
             if ($probe === null) {
                 return null;
             }
-            [$operands, $helper, $suffix] = $probe;
-            $slot = $slots[$operands] ??= $this->genTmpVarName();
+            [$lookup, $helper, $suffix] = $probe;
+            $slot = $slots[$lookup] ??= $this->genTmpVarName();
             $args[] = $helper . '(' . $slot . $suffix . ')';
+        }
+        if (!$hasDimension) {
+            return null;
         }
         // Share repeated probes only within this pure expression. A failed
         // probe reaches the ordinary expression with all operands untouched.
-        $probe = $this->withIndentedBlock(function () use ($slots, $local, $args): string {
+        $probe = $this->withIndentedBlock(function () use ($slots, $local, $args, $operation): string {
             $code = '';
-            foreach ($slots as $operands => $slot) {
-                $code .= $this->getIndent() . 'const auto *' . $slot . ' = typephp_probe_integer_dim(' . $operands . ');' . PHP_EOL;
+            foreach ($slots as $lookup => $slot) {
+                $code .= $this->getIndent() . 'const auto *' . $slot . ' = ' . $lookup . ';' . PHP_EOL;
+            }
+            if ($operation !== null) {
+                // Preserve the inner operation's overflow boundary before +=.
+                $code .= $this->getIndent() . 'return [](php::Int &total, TypePhpIntegerTerm a, TypePhpIntegerTerm b) {'
+                    . ' php::Int result; return a.valid && b.valid && !php::detail::' . $operation
+                    . '(a.value, b.value, &result) && typephp_accumulate_integers(total, {result, true});'
+                    . ' }(' . $local . ', ' . implode(', ', $args) . ');' . PHP_EOL;
+                return $code;
             }
             return $code . $this->getIndent() . 'return typephp_accumulate_integers(' . $local . ', '
                 . implode(', ', $args) . ');' . PHP_EOL;
@@ -2489,6 +2532,16 @@ trait AssignOpTrait
             return ['typephp_copy_property(' . $args . ')', [], []];
         }
         if ($consume && ($copy = $this->copyDimensionValue($expr)) !== null) {
+            // Reuse the literal hash in loops, but always copy the live
+            // bucket before evaluating another operand or resolving a write.
+            if ($this->context->inContinuableLoop && !$this->noLiteralStrings
+                && $expr instanceof Expr\ArrayDimFetch && $this->isExactStringKey($expr->dim)) {
+                $base = $this->parseIdentifier($expr->var);
+                $key = $this->literalStringPointer($this->parseIdentifier($expr->dim));
+                $slot = $this->genTmpVarName();
+                $copy = '[&]() { const auto *' . $slot . ' = php::detail::probeDim(' . $base . '.unwrap_ptr(), '
+                    . $key . '); return ' . $slot . ' ? php::copyValue(*' . $slot . ') : ' . $copy . '; }()';
+            }
             return [$copy, [], []];
         }
         [$value, $before, $after] = $this->parseExprWithCapturedStmts($expr);
@@ -2561,7 +2614,17 @@ trait AssignOpTrait
             $code .= $keyCapture;
         }
 
-        if ($consume) {
+        if ($consume && ($operator === '+' || $operator === '-')) {
+            // Both operands are owned now. Reuse the normal counter update
+            // for an integer step, including its COW, reference and overflow paths.
+            $stableKey .= '.value';
+            $stableValue .= '.value';
+            $update = $operator === '+' ? 'Add' : 'Subtract';
+            $code .= $this->getIndent() . 'if (' . $stableValue . '.isInt() && ('
+                . $stableKey . '.isString() || ' . $stableKey . '.isInt())) { '
+                . 'return typephp_update_dim<php::DimUpdate::' . $update . '>(' . $stableContainer . ', '
+                . $stableKey . ', Z_LVAL_P(' . $stableValue . '.unwrap_ptr())); }' . PHP_EOL;
+        } elseif ($consume) {
             // Keep computed-key and late variable captures at the same points
             // as value-producing writes. The final store owns the RHS.
             if ($target->dim === null) {
@@ -2597,7 +2660,9 @@ trait AssignOpTrait
             $type,
         ) . ';' . PHP_EOL;
         $code .= $this->formatCapturedStmtLines($containerAfter);
-        $code .= $this->getIndent() . 'return ' . $stableValue . ';' . PHP_EOL;
+        if (!$consume) {
+            $code .= $this->getIndent() . 'return ' . $stableValue . ';' . PHP_EOL;
+        }
         return $code . $this->getIndent() . '}()';
     }
 

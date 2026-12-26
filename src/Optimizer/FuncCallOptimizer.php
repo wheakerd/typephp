@@ -114,6 +114,8 @@ trait FuncCallOptimizer
             'array_reverse' => ['handler' => 'genArrayTransform'],
             'array_flip' => ['handler' => 'genArrayTransform'],
             'array_is_list' => ['mixedUnaryType' => Type::BOOL],
+            'array_key_first' => ['handler' => 'genArrayBoundaryKey'],
+            'array_key_last' => ['handler' => 'genArrayBoundaryKey'],
             'urlencode' => ['handler' => 'genUnaryStringTransform'],
             'rawurlencode' => ['handler' => 'genUnaryStringTransform'],
             'base64_encode' => ['handler' => 'genUnaryStringTransform'],
@@ -1585,6 +1587,21 @@ trait FuncCallOptimizer
         }
         return 'typephp_literal_contains<' . $tag . '>([](auto value) { return ' . implode(' || ', $tests)
             . '; }, [] { return ' . $this->parseArray($haystack) . '; }, ' . $args . ')';
+    }
+
+    protected function genArrayBoundaryKey(string $name, Node\Expr\FuncCall $expr, array $config): string|false
+    {
+        if (!$this->isWasiTarget() && !$this->isNanoMode() && $this->isContextBuiltinCall($expr, $name, 1, 1)
+            && ($input = $expr->args[0]->value) instanceof Node\Expr\Variable && is_string($input->name)
+            && $this->isPlainMixedLocal($input, $this->escapeVarName($input->name))) {
+            // A mixed row is often an array. Keep Zend's argument validation
+            // on the other branch, including the original function name.
+            $value = $this->parseIdentifier($input);
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::VAR);
+            return '(EXPECTED(' . $value . '.isArray()) ? php::fn::' . $name . '(php::Array(' . $value
+                . '.unwrap_ptr())) : php::call(' . $this->getFuncPtr($name) . ', php::VarList{' . $value . '}))';
+        }
+        return $this->dispatchFuncCall($name, $expr, $config);
     }
 
     protected function genArrayKeyExists(string $n, Node\Expr\FuncCall $e, array $c): string|false

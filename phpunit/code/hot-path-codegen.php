@@ -5,6 +5,24 @@ function hotPathTrace(string $value): string
     return $value;
 }
 
+function hotPathIndices(array $rows, int $i, int $step): array
+{
+    $row = $rows[$i & 7];
+    $rows[$i % 8]++;
+    $rows[$i + 1] -= $step;
+    $rows[$i + 2] = ($rows[$i + 2] ?? 0) + 1;
+    $rows[$i] = ($rows[$i] ?? 10) - 2;
+    return [array_key_first($row), array_key_last($row), $rows];
+}
+
+function hotPathEffectfulIndices(array $rows, int $i): array
+{
+    $row = $rows[$i++ % 8];
+    $rows[$i++ & 7]++;
+    $previous = $rows[$i + 1]++;
+    return [$row, $previous, $rows, $i];
+}
+
 function hotPathArrayConcat(array $values, mixed $key, mixed $suffix, mixed $other): void
 {
     $values['body'] .= $suffix;
@@ -53,6 +71,25 @@ function hotPathTypedReads(array $hash, string $str, bool $flag, int $fallback):
     // A compound left operand still needs the generic chain helper so the
     // array lookup is evaluated exactly once.
     $chainedSelection = $hash['value'] ?: $fallback;
+}
+
+function hotPathRows(array $rows, array $groups): array
+{
+    $sum = 0;
+    $pairs = [];
+    foreach ($rows as $index => $row) {
+        $sum += $row['qty'] * $row['price'];
+        $sum += $row['price'] - $row['qty'];
+        $sum += $index + $row['qty'];
+        $groups[$row['kind']] += $row['qty'];
+        $pairs[] = [$row['qty'], $row['price']];
+    }
+    return [$sum, $groups, $pairs];
+}
+
+function hotPathGroupResult(array $groups, mixed $row): mixed
+{
+    return $groups[$row['kind']] += $row['qty'];
 }
 
 function hotPathCounters(array $values, mixed $key, int $step): void
