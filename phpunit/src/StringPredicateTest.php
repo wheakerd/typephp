@@ -34,5 +34,17 @@ final class StringPredicateTest extends BaseTest
         self::assertSame(2, substr_count($literal, 'typephp_case_equals('));
         self::assertStringContainsString('InsensitivePositionFalse', $literal);
         self::assertStringNotContainsString('InsensitivePositionFalse', $original);
+
+        $offsets = $this->body($code, 'offsettests');
+        $other = $this->body($code, 'otheroffsets');
+        foreach (['ZSTR_VAL(s)[i]', 'zend_string_starts_with(', 'zend_binary_strcasecmp(',
+                  '.find(std::string_view', '.rfind(std::string_view', 'TypePhpStringTest::PositionFalse'] as $op) {
+            self::assertStringContainsString($op, $offsets);
+            self::assertStringNotContainsString($op, $other);
+            self::assertStringNotContainsString($op, $shadow);
+        }
+        self::assertSame(2, substr_count($offsets, 'TypePhpStringTest::PositionFalse'));
+        self::assertStringContainsString('typephp_isset_dim(input, offset)', $offsets);
+        self::assertSame(1, substr_count($other, 'n++'));
     }
 }

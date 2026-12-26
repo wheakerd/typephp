@@ -54,8 +54,18 @@ trait BuiltinContextOptimizer
             }
             if (!$call instanceof Expr\FuncCall) { continue; }
             $zero = $literal instanceof Node\Scalar\Int_ && $literal->value === 0;
+            if ($zero && ($test = $this->literalPrefixComparison($call)) !== null) {
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
+                return $test;
+            }
             if ($zero || $this->nativeBoolLiteral($literal) === 'false') {
-                foreach (['strpos' => 'Position', 'stripos' => 'InsensitivePosition'] as $name => $test) {
+                $tests = ['strpos' => 'Position', 'stripos' => 'InsensitivePosition'];
+                if (!$zero) {
+                    // Only absence matters for === false. Do not construct
+                    // the matching suffix or search backwards for its index.
+                    $tests += ['strstr' => 'Position', 'strrpos' => 'Position'];
+                }
+                foreach ($tests as $name => $test) {
                     if ($this->isContextBuiltinCall($call, $name, 2, 2)
                         && ($code = $this->mixedStringTest($call, $name, $test . ($zero ? 'Zero' : 'False'))) !== null
                     ) {
@@ -111,6 +121,29 @@ trait BuiltinContextOptimizer
             }
         }
         return false;
+    }
+
+    private function literalPrefixComparison(Expr\FuncCall $call): ?string
+    {
+        if ($this->isNanoMode() || !$call->name instanceof Node\Name || count($call->args) !== 3) {
+            return null;
+        }
+        $name = $this->resolveStaticFunctionCallTarget($call->name)['lower'];
+        if (!in_array($name, ['strncmp', 'strncasecmp'], true) || !$this->isContextBuiltinCall($call, $name, 3, 3)
+            || !($prefix = $call->args[1]->value) instanceof Node\Scalar\String_
+            || !($width = $call->args[2]->value) instanceof Node\Scalar\Int_ || $width->value !== strlen($prefix->value)
+            || $this->context->getMaterializedExpression($prefix) !== null
+            || $this->context->getMaterializedExpression($width) !== null
+            || ($value = $this->stringBuiltinOperand($call->args[0]->value, true)) === null) {
+            return null;
+        }
+        $match = $name === 'strncmp' ? 'zend_string_starts_with(s, prefix.str())'
+            : 'ZSTR_LEN(s) >= prefix.length() && zend_binary_strcasecmp(ZSTR_VAL(s), prefix.length(), '
+                . 'prefix.data(), prefix.length()) == 0';
+        return '[](const php::Var &input, const php::Str &prefix) -> bool { '
+            . 'if (input.isString()) { auto *s = Z_STR_P(input.unwrap_ptr()); return ' . $match . '; } '
+            . 'return php::call(' . $this->getFuncPtr($name) . ', php::VarList{input, prefix, '
+            . $this->parseIdentifier($width) . '}).toInt() == 0; }(' . $value . ', ' . $this->parseIdentifier($prefix) . ')';
     }
 
     /** The caller has ruled out numeric literals for loose comparison. */
@@ -402,6 +435,63 @@ trait BuiltinContextOptimizer
         return $target . '(' . implode(', ', $args) . ')';
     }
 
+    /**
+     * Consume a position as an integer offset, or take the portion before
+     * or after a delimiter. Only a stable local may replace both CV reads.
+     */
+    protected function consumeStringPosition(Expr $bound, ?Expr $source = null, bool $prefix = false): ?string
+    {
+        if ($this->isWasiTarget() || $this->isNanoMode() || $this->bigintTypes || $this->decimalTypes
+            || !$this->usesNativeScalarStorage(Type::INT)
+            || $this->context->getMaterializedExpression($bound) !== null) {
+            return null;
+        }
+        $search = $bound;
+        if (!$prefix) {
+            // false + 1 is 1. A bare false passed to substr is different.
+            if (!$bound instanceof Expr\BinaryOp\Plus || !$bound->right instanceof Node\Scalar\Int_
+                || $bound->right->value !== 1 || $this->context->getMaterializedExpression($bound->right) !== null) {
+                return null;
+            }
+            $search = $bound->left;
+        }
+        if (!$search instanceof Expr\FuncCall || !$search->name instanceof Node\Name
+            || $this->context->getMaterializedExpression($search) !== null) {
+            return null;
+        }
+        $name = $this->resolveStaticFunctionCallTarget($search->name)['lower'];
+        if (!in_array($name, ['strpos', 'strrpos'], true) || !$this->isContextBuiltinCall($search, $name, 2, 2)
+            || !($input = $search->args[0]->value) instanceof Expr\Variable || !is_string($input->name)
+            || ($source !== null && (!$source instanceof Expr\Variable || $source->name !== $input->name
+                || $this->context->getMaterializedExpression($source) !== null))
+            || !($needle = $search->args[1]->value) instanceof Node\Scalar\String_ || $needle->value === ''
+            || $this->context->getMaterializedExpression($needle) !== null
+            || ($value = $this->stringBuiltinOperand($input, false)) === null) {
+            return null;
+        }
+
+        $find = $name === 'strpos' ? 'find' : 'rfind';
+        $code = '[](const php::Var &input, const php::Str &needle) -> ' . ($source ? 'php::Str' : 'php::Int')
+            . ' { if (input.isString()) { auto *s = Z_STR_P(input.unwrap_ptr()); '
+            . 'const auto pos = std::string_view{ZSTR_VAL(s), ZSTR_LEN(s)}.' . $find
+            . '(std::string_view{needle.data(), needle.length()}); ';
+        if ($prefix) {
+            // On a miss pass false through the original builtin, including
+            // the caller's coercion and strict argument checks.
+            $code .= 'if (pos != std::string_view::npos) return php::fn::substr(php::Str(s), 0, static_cast<php::Int>(pos)); '
+                . 'return typephp_string_fallback(' . $this->builtinResolver('substr') . ', input, 0, php::false_); ';
+        } else {
+            $offset = '(pos == std::string_view::npos ? 0 : static_cast<php::Int>(pos)) + 1';
+            $code .= 'return ' . ($source ? 'php::fn::substr(php::Str(s), ' . $offset . ')' : $offset) . '; ';
+        }
+        // A coercion in the inner call may rebind the outer argument.
+        $code .= '} ' . ($source ? 'auto saved = php::copyValue(input); ' : '')
+            . 'auto result = php::call(' . $this->getFuncPtr($name) . ', php::VarList{input, needle}); return ';
+        $code .= $source ? 'typephp_string_fallback(' . $this->builtinResolver('substr') . ', saved, '
+            . ($prefix ? '0, result' : 'result.toInt() + 1') . ')' : 'result.toInt() + 1';
+        return $code . '; }(' . $value . ', ' . $this->parseIdentifier($needle) . ')';
+    }
+
     protected function genSubstr(string $name, Expr\FuncCall $expr, array $config): string|false
     {
         if (!$this->isWasiTarget() && $this->usesNativeScalarStorage(Type::INT)
@@ -409,6 +499,11 @@ trait BuiltinContextOptimizer
             $source = $expr->args[0]->value;
             $offset = $expr->args[1]->value;
             $length = $expr->args[2]->value ?? null;
+            if (($length === null || ($offset instanceof Node\Scalar\Int_ && $offset->value === 0))
+                && ($slice = $this->consumeStringPosition($length ?? $offset, $source, $length !== null)) !== null) {
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::STR);
+                return $slice;
+            }
             if ($this->isStableStringOffset($offset, $source)
                 && ($length === null || $this->isStableStringOffset($length, $source))
                 && ($value = $this->mixedReadValue($source)) !== null) {

@@ -1103,6 +1103,10 @@ trait BinaryOpTrait
             return $python;
         }
 
+        if ($expr->left instanceof Expr\FuncCall && ($position = $this->consumeStringPosition($expr)) !== null) {
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::INT);
+            return $position;
+        }
         return $this->parseDimArithmetic($expr)
             ?? $this->tryParseFinalIntPropertyAddChain($expr)
             ?? $this->parseBinaryOp($expr->left, $expr->right, '+');
@@ -1856,6 +1860,10 @@ trait BinaryOpTrait
             if (!$strict && !$reverse && $this->isNestedFieldRead($value, allowMixedKey: true)) {
                 return 'typephp_equals_literal(' . $this->copyNestedField($value) . ', '
                     . $this->parseCompareExpr($other) . ')';
+            }
+            if ($strict && $value instanceof Expr\ArrayDimFetch
+                && ($test = $this->mixedStringOffsetTest($value, $other)) !== null) {
+                return $test;
             }
             if (!$reverse && $strict && $value instanceof Expr\ArrayDimFetch && $value->var instanceof Expr\Variable) {
                 return null; // The existing sameString path already consumes this offset.

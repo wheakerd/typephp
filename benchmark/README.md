@@ -62,6 +62,8 @@ content hashes so changes to those inputs remain visible.
   boundary keys and string lengths with Zend PHP and checks a 1.30x time limit.
 - [row-batches/](row-batches/README.md) checks the same limit for 24 foreach
   loops covering row arithmetic, grouping, indexing and string processing.
+- [string-batches/](string-batches/README.md) compares 48 string loops,
+  including delimiter searches, byte offsets and prefix checks.
 
 `opcode-workers/` records end-to-end opcode worker measurements and a reproducible
 comparison with the previous per-file process model.

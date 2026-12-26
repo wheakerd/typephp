@@ -1,5 +1,30 @@
 <?php
 namespace {
+    function offsetTests(mixed $s, int $offset): array {
+        return [
+            $s[-1] === 'x',
+            isset($s[$offset]),
+            strncmp($s, 'id', 2) === 0,
+            0 !== strncasecmp($s, 'id', 2),
+            strstr($s, ':') !== false,
+            strrpos($s, ':') === false,
+            substr($s, 0, strpos($s, ':')),
+            substr($s, strrpos($s, ':') + 1),
+        ];
+    }
+
+    function otherOffsets(mixed $s, int $n): array {
+        return [
+            $s[$n++] === 'x',
+            $s[0] === 'xx',
+            strncmp($s, 'id', 1) === 0,
+            strncasecmp($s, 'id', $n) === 0,
+            strrpos($s, ':') === 0,
+            substr($s, 0, strpos($s, ':', 1)),
+            substr($s, strrpos($s, '') + 1),
+        ];
+    }
+
     function literalTests(mixed $v, int $offset, int $length): array {
         return [
             substr($v, $offset, $length) === "a\0b",
@@ -39,7 +64,12 @@ namespace {
 }
 namespace PredicateShadow {
     function trim(string $s): string { return 'app'; }
+    function strpos(string $s, string $needle): int { return 0; }
+    function strncmp(string $s, string $prefix, int $width): int { return 1; }
     function tests(string $s): array {
-        return [trim($s) === 'app', substr($s, 1) == 'ok', strtolower($s) === 'ok'];
+        return [
+            trim($s) === 'app', substr($s, 1) == 'ok', strtolower($s) === 'ok',
+            substr($s, strpos($s, '-') + 1), strncmp($s, 'id', 2) === 0,
+        ];
     }
 }

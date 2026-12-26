@@ -231,10 +231,50 @@ trait ArrayExpressionTrait
         return $root . ', ' . implode(', ', array_reverse($keys));
     }
 
+    /** @return array{string, string}|null A stable local and a pure integer offset. */
+    protected function mixedStringOffsetOperands(Expr\ArrayDimFetch $read): ?array
+    {
+        if ($this->isWasiTarget() || $this->isNanoMode() || !$this->usesNativeScalarStorage(Type::INT)
+            || !$read->var instanceof Expr\Variable || !$read->dim || !$this->isSimpleIntegerOperand($read->dim)
+            || $this->context->getMaterializedExpression($read) !== null
+            || $this->getTypedArrayAccessDefinition($read) !== null || $this->getLiteralArrayElement($read) !== null
+            || $this->detectDeclaredClassOfExpr($read->var) !== ''
+            || ($input = $this->mixedReadValue($read->var)) === null) {
+            return null;
+        }
+        return [$input, $this->parseExpr($read->dim)];
+    }
+
+    protected function mixedStringOffsetTest(Expr\ArrayDimFetch $read, ?Node\Scalar\String_ $literal = null): ?string
+    {
+        if (($literal !== null && strlen($literal->value) !== 1)
+            || ($operands = $this->mixedStringOffsetOperands($read)) === null) {
+            return null;
+        }
+        [$input, $offset] = $operands;
+        $body = '[](php::Var &input, php::Int offset) -> bool { if (input.isString()) { '
+            . 'const auto *s = Z_STR_P(input.unwrap_ptr()); const auto i = php::String::normalizeOffset(offset, ZSTR_LEN(s)); ';
+        if ($literal === null) {
+            $body .= 'return i >= 0; } return typephp_isset_dim(input, offset);';
+        } else {
+            // Out-of-range reads must retain the ordinary diagnostics. A zero
+            // byte is a real character and must not match a missing offset.
+            $body .= 'if (i >= 0) return static_cast<unsigned char>(ZSTR_VAL(s)[i]) == '
+                . ord($literal->value) . '; zend_error(E_WARNING, "Uninitialized string offset " ZEND_LONG_FMT, offset); '
+                . 'php::throwErrorIfOccurred(); return false; } return php::sameString(typephp_read_dim(input, offset), '
+                . $this->parseIdentifier($literal) . ');';
+        }
+        return $body . ' }(' . $input . ', ' . $offset . ')';
+    }
+
     protected function parseDirectArrayPresence(NodeAbstract $expr, bool $getValue, ?string $result = null): ?string
     {
         $operands = $this->getDirectArrayDimOperands($expr);
         if ($operands === null) {
+            if (!$getValue && $expr instanceof Expr\ArrayDimFetch
+                && ($test = $this->mixedStringOffsetTest($expr)) !== null) {
+                return $test;
+            }
             $args = $this->getArrayProbeArguments($expr);
             if ($args === null) {
                 return null;

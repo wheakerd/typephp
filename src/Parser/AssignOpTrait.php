@@ -2531,6 +2531,18 @@ trait AssignOpTrait
         if ($consume && ($args = $this->propertyProbeArguments($expr)) !== null) {
             return ['typephp_copy_property(' . $args . ')', [], []];
         }
+        if ($consume && $expr instanceof Expr\ArrayDimFetch
+            && ($operands = $this->mixedStringOffsetOperands($expr)) !== null) {
+            // Own the byte or array bucket before the next operand can run
+            // PHP. probeFieldOffset also handles negative string offsets.
+            $copy = '[](php::Var &input, php::Int offset) -> php::Var { zval byte; '
+                . 'const auto *slot = typephp_detail::probeFieldOffset<BP_VAR_R>(input.unwrap_ptr(), offset, byte); '
+                . 'if (slot) return php::copyValue(*slot); '
+                . 'if (input.isString()) { zend_error(E_WARNING, "Uninitialized string offset " ZEND_LONG_FMT, offset); '
+                . 'php::throwErrorIfOccurred(); return php::copyValue(ZSTR_EMPTY_ALLOC()); } '
+                . 'return php::copyValue(typephp_read_dim(input, offset)); }(' . implode(', ', $operands) . ')';
+            return [$copy, [], []];
+        }
         if ($consume && ($copy = $this->copyDimensionValue($expr)) !== null) {
             // Reuse the literal hash in loops, but always copy the live
             // bucket before evaluating another operand or resolving a write.
