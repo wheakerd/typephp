@@ -541,6 +541,10 @@ trait FuncCallOptimizer
             $name = $targetName;
         }
 
+        if (in_array($name, ['count', 'strlen', 'min', 'max', 'abs', 'array_sum', 'array_product', 'in_array'], true)
+            && ($row = $this->rowBuiltin($name, $expr)) !== null) {
+            return $row;
+        }
         $test = $config['fieldTest'] ?? $this->predicateMask($config);
         if ($test !== null && $this->isContextBuiltinCall($expr, $name, 1, 1)) {
             $value = $expr->args[0]->value;

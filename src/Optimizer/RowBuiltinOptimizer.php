@@ -1,0 +1,264 @@
+<?php
+
+namespace TypePhp\Optimizer;
+
+use PhpParser\Node;
+use PhpParser\Node\Expr;
+use TypePhp\Type;
+
+/** Consume short arrays in loops without constructing intermediate arrays. */
+trait RowBuiltinOptimizer
+{
+    private function rowLocal(Expr $source): ?string
+    {
+        if (!$source instanceof Expr\Variable || !is_string($source->name)
+            || $this->getTypedArrayDefinition($source) !== null || $this->isSuperGlobal($source->name)) {
+            return null;
+        }
+        $local = $this->parseIdentifier($source);
+        return $this->isPlainMixedLocal($source, $local) ? $local : null;
+    }
+
+    private function canOptimizeRowBuiltins(): bool
+    {
+        return $this->context->inContinuableLoop && !$this->isWasiTarget() && !$this->isNanoMode()
+            && !$this->debug && !$this->bigintTypes && !$this->decimalTypes && $this->usesNativeScalarStorage(Type::INT);
+    }
+
+    private function rowCall(Expr $call, string $name, int $min, int $max): bool
+    {
+        return !$call->getAttribute('typephpAsync') && $this->context->getMaterializedExpression($call) === null
+            && $this->isContextBuiltinCall($call, $name, $min, $max);
+    }
+
+    /**
+     * The probe must not invoke PHP or modify a value. Compile the normal
+     * expression once, including its ordered temporaries, for all misses.
+     */
+    private function guardedRowResult(Expr\FuncCall $call, string $type, string $input, string $body): string
+    {
+        $ordinary = clone $call;
+        $ordinary->setAttribute('rowBuiltinFallback', true);
+        [$result, $before, $after] = $this->parseExprWithCapturedStmts($ordinary);
+        $tmp = $this->genTmpVarName();
+        $call->setAttribute(self::ATTR_LOWERED_TYPE, $type);
+        return '[](const php::Var &row, auto fallback) -> ' . $type . ' { '
+            . 'if (!row.isArray()) return fallback(); [[maybe_unused]] auto *table = row.array(); ' . $body
+            . ' }(' . $input . ', [&]() -> ' . $type . ' {' . PHP_EOL
+            . $this->formatCapturedStmtLines($before)
+            . $this->getIndent() . $type . ' ' . $tmp . ' = ' . $result . ';' . PHP_EOL
+            . $this->formatCapturedStmtLines($after)
+            . $this->getIndent() . 'return ' . $tmp . '; })';
+    }
+
+    private function rowBuiltin(string $name, Expr\FuncCall $call): ?string
+    {
+        if (!$this->canOptimizeRowBuiltins() || $call->getAttribute('rowBuiltinFallback')
+            || !$this->rowCall($call, $name, 1, 3)) {
+            return null;
+        }
+        if ($name === 'in_array') {
+            return $this->strictRowMembership($call, $name);
+        }
+        if ($name === 'abs' || (($name === 'min' || $name === 'max') && count($call->args) === 2)) {
+            return $this->rowFieldMath($call, $name);
+        }
+        if (count($call->args) !== 1) {
+            return null;
+        }
+        $arg = $call->args[0]->value;
+        if ($this->context->getMaterializedExpression($arg) !== null) {
+            return null;
+        }
+        if ($name === 'count') {
+            return $this->rowCount($call, $arg);
+        }
+        if ($name === 'strlen') {
+            return $this->rowKeyLength($call, $arg);
+        }
+        return $this->rowReduction($call, $name, $arg);
+    }
+
+    private function rowReduction(Expr\FuncCall $call, string $name, Expr $arg): ?string
+    {
+        $absolute = $name === 'array_sum' && $this->rowCall($arg, 'array_map', 2, 2)
+            && $arg->args[0]->value instanceof Node\Scalar\String_ && $arg->args[0]->value->value === 'abs'
+            && $this->isInternalFunction('abs') && !$this->findNativeFunction('\abs');
+        $input = $this->rowLocal($absolute ? $arg->args[1]->value : $arg);
+        if ($input === null) {
+            return null;
+        }
+        $initial = match ($name) {
+            'array_sum' => '0',
+            'array_product' => '1',
+            'min' => 'ZEND_LONG_MAX',
+            'max' => 'ZEND_LONG_MIN',
+        };
+        $step = match ($name) {
+            'array_sum' => 'if (php::detail::intAddOverflow(total, n, &total)) return fallback();',
+            'array_product' => 'if (php::detail::intMulOverflow(total, n, &total)) return fallback();',
+            'min' => 'if (n < total) total = n;',
+            'max' => 'if (n > total) total = n;',
+        };
+        $check = $name === 'min' || $name === 'max' ? 'if (!zend_hash_num_elements(table)) return fallback(); ' : '';
+        $normalize = $absolute ? 'if (n == ZEND_LONG_MIN) return fallback(); if (n < 0) n = -n; ' : '';
+        return $this->guardedRowResult($call, Type::VAR, $input, $check
+            . 'php::Int total = ' . $initial . '; zval *item; ZEND_HASH_FOREACH_VAL(table, item) { '
+            . 'ZVAL_DEREF(item); if (Z_TYPE_P(item) != IS_LONG) return fallback(); php::Int n = Z_LVAL_P(item); '
+            . $normalize . $step . ' } ZEND_HASH_FOREACH_END(); return total;');
+    }
+
+    private function rowCount(Expr\FuncCall $call, Expr $arg): ?string
+    {
+        $size = 'zend_hash_num_elements(table)';
+        $source = $arg;
+        $extra = null;
+        if ($this->rowCall($arg, 'array_keys', 1, 1) || $this->rowCall($arg, 'array_values', 1, 1)) {
+            $source = $arg->args[0]->value;
+        } elseif ($this->rowCall($arg, 'array_filter', 1, 1)
+            && ($input = $this->rowLocal($arg->args[0]->value)) !== null) {
+            // Retain a snapshot across object casts and NaN diagnostics.
+            return $this->guardedRowResult($call, Type::INT, $input,
+                'return php::fn::countFilteredValues(' . $this->getFuncPtr('array_filter') . ', php::Array(row.unwrap_ptr()));');
+        } elseif ($this->rowCall($arg, 'array_slice', 2, 3)) {
+            $source = $arg->args[0]->value;
+            $bounds = [];
+            foreach (array_slice($arg->args, 1) as $bound) {
+                if (!$this->isSimpleIntegerOperand($bound->value)
+                    || !($bound->value instanceof Node\Scalar\Int_ || $bound->value instanceof Expr\UnaryMinus)) {
+                    return null;
+                }
+                $bounds[] = $this->parseExpr($bound->value);
+            }
+            $size = 'typephp_detail::sliceRange(' . $size . ', ' . implode(', ', $bounds) . ').length';
+        } elseif ($arg instanceof Expr\BinaryOp\Plus) {
+            $source = $arg->left;
+            $extra = $arg->right;
+        } elseif ($this->rowCall($arg, 'array_merge', 2, 2)) {
+            $source = $arg->args[0]->value;
+            $extra = $arg->args[1]->value;
+        }
+        $input = $this->rowLocal($source);
+        if ($input === null) {
+            return null;
+        }
+        if ($extra !== null) {
+            // With one exact string key, both union and merge add one entry
+            // iff it was absent. A computed value could have side effects.
+            if (!$extra instanceof Expr\Array_ || count($extra->items) !== 1
+                || $this->context->getMaterializedExpression($extra) !== null
+                || !($item = $extra->items[0]) || $item->unpack || $item->byRef || !$item->key
+                || !$this->isExactStringKey($item->key)
+                || !($item->value instanceof Node\Scalar\Int_ || $item->value instanceof Node\Scalar\String_)) {
+                return null;
+            }
+            $size .= ' + !zend_hash_exists(table, (' . $this->parseIdentifier($item->key) . ').str())';
+        }
+        return $this->guardedRowResult($call, Type::INT, $input, 'return ' . $size . ';');
+    }
+
+    /** Both strict membership and a search compared to false need only a hit. */
+    private function strictRowMembership(Expr\FuncCall $call, string $name): ?string
+    {
+        if (!$this->canOptimizeRowBuiltins() || count($call->args) !== 3
+            || $this->nativeBoolLiteral($call->args[2]->value) !== 'true'
+            || ($input = $this->rowLocal($call->args[1]->value)) === null) {
+            return null;
+        }
+        $needle = $call->args[0]->value;
+        if ($this->context->getMaterializedExpression($needle) !== null) {
+            return null;
+        }
+        if ($needle instanceof Node\Scalar\Int_ && $this->isNativeIntegerValue($needle)) {
+            $type = 'php::Int';
+            $test = 'Z_TYPE_P(item) == IS_LONG && Z_LVAL_P(item) == needle';
+        } elseif ($needle instanceof Node\Scalar\String_) {
+            $type = 'const php::Str &';
+            $test = 'Z_TYPE_P(item) == IS_STRING && zend_string_equals(Z_STR_P(item), needle.str())';
+        } else {
+            return null;
+        }
+        if ($name === 'in_array') {
+            $call->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
+        }
+        $fallback = 'php::call(' . $this->getFuncPtr($name) . ', php::VarList{needle, row, true})';
+        $fallback = $name === 'in_array' ? $fallback . '.toBool()' : '!' . $fallback . '.isFalse()';
+        return '[](' . $type . ' needle, const php::Var &row) -> bool { if (!row.isArray()) return ' . $fallback
+            . '; zval *item; ZEND_HASH_FOREACH_VAL(row.array(), item) { ZVAL_DEREF(item); if (' . $test
+            . ') return true; } ZEND_HASH_FOREACH_END(); return false; }(' . $this->parseIdentifier($needle)
+            . ', ' . $input . ')';
+    }
+
+    /** Resolve only literal offsets of the same mixed local, without invoking ArrayAccess. */
+    private function rowFieldKey(Expr $field, ?string &$input): ?string
+    {
+        if (!$field instanceof Expr\ArrayDimFetch || !$field->dim || !$this->isExactStringKey($field->dim)
+            || $this->noLiteralStrings || $this->dimensionReadArguments($field) === null
+            || ($local = $this->rowLocal($field->var)) === null || ($input !== null && $input !== $local)) {
+            return null;
+        }
+        $input = $local;
+        return '(' . $this->parseIdentifier($field->dim) . ').str()';
+    }
+
+    private function rowFieldMath(Expr\FuncCall $call, string $name): ?string
+    {
+        $input = null;
+        if ($name === 'abs') {
+            $diff = $call->args[0]->value;
+            if (count($call->args) !== 1 || !$diff instanceof Expr\BinaryOp\Minus
+                || $this->context->getMaterializedExpression($diff) !== null
+                || ($left = $this->rowFieldKey($diff->left, $input)) === null
+                || ($right = $this->rowFieldKey($diff->right, $input)) === null) {
+                return null;
+            }
+            return $this->guardedRowResult($call, Type::VAR, $input,
+                'auto a = typephp_integer_dim(php::detail::probeDim(row.unwrap_ptr(), ' . $left . ')); '
+                . 'auto b = typephp_integer_dim(php::detail::probeDim(row.unwrap_ptr(), ' . $right . ')); '
+                . 'php::Int delta; if (!a.valid || !b.valid || php::detail::intSubOverflow(a.value, b.value, &delta) '
+                . '|| delta == ZEND_LONG_MIN) return fallback(); return delta < 0 ? -delta : delta;');
+        }
+        // Each level has exactly one literal bound and one live operand.
+        $node = $call;
+        $steps = [];
+        while ($node instanceof Expr\FuncCall && count($steps) < 2) {
+            $min = $this->rowCall($node, 'min', 2, 2);
+            if (!$min && !$this->rowCall($node, 'max', 2, 2)) {
+                return null;
+            }
+            [$bound, $value] = [$node->args[0]->value, $node->args[1]->value];
+            if (!$bound instanceof Node\Scalar\Int_) {
+                [$bound, $value] = [$value, $bound];
+            }
+            if (!$bound instanceof Node\Scalar\Int_ || !$this->isNativeIntegerValue($bound)) {
+                return null;
+            }
+            $limit = $this->parseIdentifier($bound);
+            $steps[] = 'if (n ' . ($min ? '>' : '<') . ' ' . $limit . ') n = ' . $limit . '; ';
+            $node = $value;
+        }
+        if (($key = $this->rowFieldKey($node, $input)) === null) {
+            return null;
+        }
+        return $this->guardedRowResult($call, Type::VAR, $input,
+            'auto field = typephp_integer_dim(php::detail::probeDim(row.unwrap_ptr(), ' . $key . ')); '
+            . 'if (!field.valid) return fallback(); php::Int n = field.value; '
+            . implode('', array_reverse($steps)) . 'return n;');
+    }
+
+    private function rowKeyLength(Expr\FuncCall $call, Expr $arg): ?string
+    {
+        if (!$arg instanceof Expr\ArrayDimFetch || !$arg->dim instanceof Node\Scalar\Int_
+            || $arg->dim->value < 0 || !$this->isNativeIntegerValue($arg->dim)
+            || !$this->rowCall($arg->var, 'array_keys', 1, 1)
+            || ($input = $this->rowLocal($arg->var->args[0]->value)) === null) {
+            return null;
+        }
+        $index = $this->parseIdentifier($arg->dim);
+        // Physical bucket order equals array_keys order only without holes.
+        return $this->guardedRowResult($call, Type::INT, $input,
+            'if (HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || ' . $index
+            . ' >= table->nNumUsed) return fallback(); auto *key = table->arData[' . $index . '].key; '
+            . 'return key ? static_cast<php::Int>(ZSTR_LEN(key)) : fallback();');
+    }
+}

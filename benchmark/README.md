@@ -64,6 +64,8 @@ content hashes so changes to those inputs remain visible.
   loops covering row arithmetic, grouping, indexing and string processing.
 - [string-batches/](string-batches/README.md) compares 48 string loops,
   including delimiter searches, byte offsets and prefix checks.
+- [row-functions/](row-functions/README.md) measures 24 loops applying
+  array functions, strict membership tests and numeric bounds to each row.
 
 `opcode-workers/` records end-to-end opcode worker measurements and a reproducible
 comparison with the previous per-file process model.

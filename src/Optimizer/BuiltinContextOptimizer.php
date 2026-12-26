@@ -19,6 +19,8 @@ use TypePhp\Type;
 /** Optimize proven builtin compositions while preserving evaluation boundaries. */
 trait BuiltinContextOptimizer
 {
+    use RowBuiltinOptimizer;
+
     /** Consume a strict predicate without materializing the intermediate result. */
     protected function genBuiltinPredicateComparison(Expr\BinaryOp $expr): string|false
     {
@@ -34,6 +36,11 @@ trait BuiltinContextOptimizer
                     && $this->canonicalUniversalMethodName($call->name->toString()) === 'search'
                 ) {
                     $search = $this->normalizeBuiltinSyntax($call);
+                }
+                if ($search instanceof Expr\FuncCall && $this->rowCall($search, 'array_search', 3, 3)
+                    && ($found = $this->strictRowMembership($search, 'array_search')) !== null) {
+                    $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
+                    return '!(' . $found . ')';
                 }
                 if ($search instanceof Expr\FuncCall && $this->isContextBuiltinCall($search, 'array_search', 2, 3)
                     && $this->hasOptimizerSafeReflectedArguments('array_search', $search, [])
