@@ -45,11 +45,11 @@ A **list** here is a PHP array satisfying `array_is_list($data)`. Keys must be i
 | `std::vector<T>` | A list | Append in order, producing one element per entry |
 | `std::array<T, N>` | A list of exactly N entries | Write by position without truncation or padding |
 | `std::array<T, [R, C]>` | A list of R rows, each a list of C entries | Check each dimension recursively and write the leaves |
-| `std::map<K, V>` and `std::orderedMap<K, V>` | A list requires `K = int`. For other arrays every stored key must match K | Preserve key-value pairs, including negative and sparse integer keys. Ordered maps sort by key |
+| `std::map<K, V>` and `std::orderedMap<K, V>` | A list requires `int` or a fixed-width integer key. For other arrays every stored key must match K | Preserve key-value pairs, including negative and sparse integer keys. Ordered maps sort by key |
 
 Vectors and fixed arrays reject sparse, out-of-order and associative keys. To discard keys explicitly, use `std::vector<int>(array_values($data))`. Fixed arrays require lists only at the declared dimensions. A leaf of type PHP `array` can itself have associative keys. Read the leaf with `$leaf = $fixed[0];` before accessing `$leaf['k']`. The compiler interprets `$fixed[0]['k']` as an extra fixed-array dimension.
 
-Check keys as stored by PHP. A key such as `'0'` normalizes to an integer, while `'01'` remains a string. Preserve keys without coercion or renumbering. Mixed-key arrays cannot satisfy a single map key type.
+Check keys as stored by PHP. A key such as `'0'` normalizes to an integer, while `'01'` remains a string. Keys keep their PHP integer or string category and are never renumbered. After validation, integer keys convert to the declared width. If two keys convert to the same key, the later value wins. Mixed-key arrays cannot satisfy a single map key type.
 
 **Empty arrays.** A runtime value `$empty = [];` is a list and can initialize only integer-keyed maps. Use `std::map<string, int>()` for an empty string-keyed map. The existing explicit empty initializer `std::map<string, int>([])` denotes empty construction at compile time. This spelling remains valid. Vectors accept empty lists. Fixed arrays require the corresponding dimension to have length zero.
 

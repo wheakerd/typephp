@@ -47,6 +47,24 @@ final class StdContainerParameterTest extends BaseTest
         self::assertSame([3, 2], $matrix->stdContainer['sizes']);
     }
 
+    public function testFixedWidthStorageAndMatchingNativeFields(): void
+    {
+        $this->compile('std-fixed-width.php');
+        global $translator;
+        $code = file_get_contents($translator->getCppFile(TYPEPHP_ROOT_PATH . '/phpunit/code/std-fixed-width.php'));
+        self::assertStringContainsString('php::StdMap<uint8_t, int16_t>', $code);
+        self::assertStringContainsString('php::StdOrderedMap<int32_t, uint64_t>', $code);
+        self::assertStringContainsString('php::StdVector<float>', $code);
+        self::assertStringContainsString('php::StdArray<php::StdArray<uint16_t, 3>, 2>', $code);
+        self::assertStringContainsString('map_ref.offsetSet(row->key, row->value)', $code);
+        self::assertStringContainsString('samples_ref.push_back(row->ratio)', $code);
+        self::assertStringContainsString('map_ref.offsetSet(static_cast<uint8_t>(', $code);
+        self::assertStringContainsString('static_cast<int16_t>(', $code);
+        self::assertStringContainsString('static_cast<php::Int>(map_ref.readValue(row->key))', $code);
+        $function = (new ReflectionMethod($translator, 'getFunction'))->invoke($translator, 'fixed_storage');
+        self::assertSame(12, $function->argInfoList[0]->stdContainer['bytes']);
+    }
+
     public function testNativeElementsUseOnlyTypedReferences(): void
     {
         $this->compile('native-std-container-parameters.php');
@@ -91,6 +109,39 @@ final class StdContainerParameterTest extends BaseTest
 
     public static function invalidDeclarations(): iterable
     {
+        foreach (['int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32', 'uint64', 'float32'] as $width) {
+            yield "list $width" => ["function f(std::list<$width> \$a) {}", 'does not support fixed-width type'];
+            yield "dict $width" => ["function f() { \$a = std::dict<int, $width>(); }", 'does not support fixed-width type'];
+        }
+        yield 'fixed dict key' => ['function f(std::dict<uint16, int> $a) {}', 'does not support fixed-width type'];
+        foreach (['map', 'orderedMap'] as $kind) {
+            yield "float32 key $kind" => ["function f() { \$a = std::{$kind}<float32, int>(); }", 'cannot use float32 as a key'];
+        }
+        foreach ([
+            'class C { public uint16 $x; }',
+            'class C { function __construct(public int8 $x) {} }',
+            '#[Native] class C { function f(uint32 $x) {} }',
+            'function f(?uint64 $x) {}',
+            'function f(): float32 { return 1.0; }',
+            'function f(int16|string $x) {}',
+        ] as $declaration) {
+            yield $declaration => [$declaration, 'only allowed on Native properties'];
+        }
+        yield 'fixed callback' => ['function f(std::func<(int8): int> $fn) {}', 'not allowed in std::func'];
+        yield 'fixed value mismatch' => [
+            'function f(std::vector<uint8> $v) {} function g(std::vector<int8> $v) { f($v); }',
+            'std::vector<uint8>, got std::vector<int8>',
+        ];
+        yield 'fixed key mismatch' => [
+            'function f(std::map<uint16, float32> $v) {} function g(std::map<int, float32> $v) { f($v); }',
+            'std::map<uint16, float32>, got std::map<int, float32>',
+        ];
+        yield 'fixed row mismatch' => [
+            'function f(std::array<uint16, [2, 2]> $a, std::array<uint8, 2> $v) { $a[1] = $v; }',
+            'Cannot assign non-matching',
+        ];
+        yield 'fixed wrong value' => ['function f(std::vector<int32> $v) { $v[] = "42"; }', 'value must have type'];
+        yield 'fixed wrong key' => ['function f(std::map<uint64, int> $v) { $v["2"] = 1; }', 'key must have type'];
         yield 'invalid key' => ['function foo(std::map<float, int> $vec): void {}', 'key only supports int or string'];
         yield 'reference' => ['function foo(std::vector<int> &$vec): void {}', 'does not support reference'];
         yield 'variadic' => ['function foo(std::vector<int> ...$vec): void {}', 'does not support reference'];

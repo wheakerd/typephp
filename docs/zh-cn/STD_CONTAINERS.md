@@ -321,6 +321,47 @@ $map = std::orderedMap<string, User>();
 
 类类型容器会在写入时检查对象类型，避免错误对象混入。
 
+## 定宽整数和 float32
+
+如果传感器编号在 0 到 65535 之间，可以用 `uint16` 存储编号。如果温度只需单精度，可以用 `float32` 存储读数。
+
+```php
+#[Native]
+class Reading
+{
+    public uint16 $sensor;
+    public float32 $temperature;
+}
+
+function main(): void
+{
+    $r = new Reading();
+    $r->sensor = 7;
+    $r->temperature = 23.5;
+
+    $latest = std::map<uint16, float32>();
+    $latest[$r->sensor] = $r->temperature;
+    $latest[8] = 21;
+    var_dump($latest[7], $latest[8]);
+}
+```
+
+输出为 `float(23.5)` 和 `float(21)`。第一条写入直接使用原生对象的同类型字段。第二条写入把整数键 `8` 转为 `uint16`，把整数值 `21` 转为 `float32`。
+
+| 类型 | Map 和 OrderedMap 的键 | Array、Vector、Map 和 OrderedMap 的值 | 读入 PHP 表达式 |
+| --- | --- | --- | --- |
+| `int8`、`int16`、`int32` | 支持 | 支持 | `int` |
+| `uint8`、`uint16`、`uint32`、`uint64` | 支持 | 支持 | `int` |
+| `float32` | 不支持 | 支持 | `float` |
+
+这些类型只用于上述 C++ 容器和[原生类属性](NATIVE_CLASS_OBJECT.md)，包括构造器提升属性。`std::list`、`std::dict`、普通类属性、独立的函数参数和返回类型以及回调签名都不能使用。可以传递或返回整个容器，声明中的类型必须完全匹配。例如，`std::vector<uint8>` 不能传给要求 `std::vector<int>` 的函数。
+
+写入时，编译器先检查 PHP 值类型，再按目标类型转换。只有原生属性与目标存储类型完全相同时才能省略转换，位宽相同但符号不同也需要转换。查询、更新和删除使用相同的键转换规则。将元素传给 ZendVM 或把容器转成 PHP 数组时，定宽整数键和值都变成 PHP `int`，`float32` 值变成 PHP `float`。
+
+> **请自行保证数值范围、符号和精度。** 赋值、复制和导入数组时不会额外检查数值是否能无损转换。整数可能溢出、截断或改变符号。`uint64` 超过 `PHP_INT_MAX` 后读回可能为负数。`float32` 可能溢出或丢失精度，例如 `16777217.0` 可能变成 `16777216.0`。转回 `float` 也无法恢复丢失的精度。
+>
+> 转换还可能让不同的键指向同一项。例如 `std::map<uint8, int>` 中的 `1` 和 `257` 都会存为键 `1`，后写入的值会覆盖之前的值。
+
 ## 与 PHP Array 的转换
 
 当 std 容器赋值给普通变量时，会自动转换为 PHP Array：

@@ -90,6 +90,18 @@ class Visitor extends NodeVisitorAbstract
 
         $this->guard($node, static fn () => CompileTimeAttribute::validateNode($node));
         $this->guard($node, static fn () => NativeClassAttributeLowering::lower($node), 'Native');
+        // Lower eligible fields first. Any remaining fixed-width annotation is outside its storage context.
+        if ($node instanceof Stmt\Class_ && NativeClassAttributeLowering::isNative($node)) {
+            $this->guard(
+                $node,
+                static fn () => NativePropertyTypeLowering::lowerClass($node),
+                'Native',
+            );
+        }
+        if ($node instanceof Node\Param || $node instanceof Stmt\Property || $node instanceof Stmt\ClassConst
+            || $node instanceof Node\FunctionLike || $node instanceof Stmt\Enum_) {
+            $this->guard($node, static fn () => NativePropertyTypeLowering::validateDeclaration($node));
+        }
         $this->guard($node, static fn () => FunctionAttributeLowering::lower($node));
         $this->guard($node, static fn () => GetterLowering::validateTarget($node), 'Getter');
         $this->guard($node, static fn () => PropertyMethodLowering::validateTarget($node));
@@ -136,13 +148,6 @@ class Visitor extends NodeVisitorAbstract
 
         $methods = [];
         $classReadonly = $node instanceof Stmt\Class_ && $node->isReadonly();
-        if ($node instanceof Stmt\Class_ && NativeClassAttributeLowering::isNative($node)) {
-            $this->guard(
-                $node,
-                static fn () => NativePropertyTypeLowering::lowerClass($node),
-                'Native',
-            );
-        }
         foreach ($node->stmts as $stmt) {
             if ($stmt instanceof Stmt\Property) {
                 foreach (PropertyHookLowering::lowerProperty($stmt) as $method) {

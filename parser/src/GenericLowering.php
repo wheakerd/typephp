@@ -133,6 +133,9 @@ final class GenericLowering extends NodeVisitorAbstract
                 // Keep class names as AST nodes so the PHP library stub resolver
                 // can qualify imports before dropping the file's use statements.
                 $key = strtolower($name->toCodeString());
+                if (isset(FixedWidthType::TYPES[$key])) {
+                    throw new Error("Fixed-width type {$key} is not allowed in std::func", $name->getAttributes());
+                }
                 if (!$name->getAttribute('byRef') && !isset(self::TYPES[$key])
                     && !in_array($key, ['mixed', 'void', 'never', 'null', 'callable', 'static', 'true', 'false', 'iterable', 'resource'], true)) {
                     $args[] = new Arg(new Expr\ClassConstFetch($name, 'class', $name->getAttributes()));
@@ -147,7 +150,8 @@ final class GenericLowering extends NodeVisitorAbstract
             $args[] = new Arg(new Node\Scalar\String_($kind, $type->name->getAttributes()));
             foreach ($type->arguments as $arg) {
                 if ($arg instanceof Name) {
-                    $builtin = $arg->isUnqualified() ? self::TYPES[strtolower($arg->toString())] ?? null : null;
+                    $name = $arg->isUnqualified() ? strtolower($arg->toString()) : '';
+                    $builtin = isset(FixedWidthType::TYPES[$name]) ? ucfirst($name) : (self::TYPES[$name] ?? null);
                     if ($builtin === null && in_array(strtolower($arg->toString()), ['void', 'never', 'null', 'mixed'], true)) {
                         throw new Error('Invalid Std element type ' . $arg->toString(), $arg->getAttributes());
                     }

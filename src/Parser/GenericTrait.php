@@ -108,6 +108,7 @@ trait GenericTrait
             $this->fatalError($call, 'Native containers cannot be constructed from an existing value');
         }
         if ($var !== null && $call->getAttribute('aotLocalMap') && $this->isVarExpr($source)
+            && !isset($info['keyStorage']) && !isset($info['valueStorage'])
             && in_array($info['type'], [Type::INT, Type::FLOAT, Type::BOOL, Type::STR], true)
             && $this->hasLocalVar($input = $this->parseVariable($source))
             && $this->getRawVarType($input) === Type::ARRAY) {
@@ -164,13 +165,15 @@ trait GenericTrait
 
     private function containerTypeName(array $info): string
     {
-        $element = $info['class'] ?? match ($info['type']) {
+        $element = $info['valueStorage'] ?? $info['class'] ?? match ($info['type']) {
             Type::STR => 'string',
             Type::VAR => 'any',
             default => strtolower(substr($info['type'], strlen('php::'))),
         };
         $kind = $info['kind'] === 'ordered_map' ? 'orderedMap' : $info['kind'];
-        $args = isset($info['keyType']) ? $this->strictScalarTypeName($info['keyType']) . ', ' . $element : $element;
+        $args = isset($info['keyType'])
+            ? ($info['keyStorage'] ?? $this->strictScalarTypeName($info['keyType'])) . ', ' . $element
+            : $element;
         if (isset($info['dimensions'])) {
             $sizes = implode(', ', $info['dimensions']);
             $args .= count($info['dimensions']) === 1 ? ", $sizes" : ", [$sizes]";

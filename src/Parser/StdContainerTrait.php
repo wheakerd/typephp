@@ -18,6 +18,7 @@ use PhpParser\NodeAbstract;
 use PhpParser\Node;
 use TypePhp\Entity\FunctionDef;
 use TypePhp\Transform\CompileTimeAttribute;
+use TypePhp\Syntax\FixedWidthType;
 use TypePhp\Syntax\GenericLowering;
 
 trait StdContainerTrait
@@ -72,28 +73,52 @@ trait StdContainerTrait
         if ($kind === 'vector') {
             return $this->stdVectorInfo($value);
         }
-        $key = $this->parseStdMapKeyType($args[0]->value, $owner);
-        return $this->stdMapInfo($kind === 'map' ? 'map' : 'ordered_map', $key, $value);
+        $keyStorage = $this->stdFixedWidthType($args[0]->value);
+        if ($keyStorage === 'float32') {
+            $this->fatalError($args[0]->value, "{$owner} cannot use float32 as a key");
+        }
+        $key = $keyStorage === null ? $this->parseStdMapKeyType($args[0]->value, $owner) : Type::INT;
+        return $this->stdMapInfo($kind === 'map' ? 'map' : 'ordered_map', $key, $value, $keyStorage);
+    }
+
+    private function stdFixedWidthType(NodeAbstract $expr): ?string
+    {
+        if (!$this->isClassConstFetch($expr) || !$this->isNameExpr($expr->class) || !$this->isIdExpr($expr->name)
+            || strcasecmp(ltrim($expr->class->toString(), '\\'), 'Type') !== 0) {
+            return null;
+        }
+        $name = strtolower($expr->name->name);
+        return isset(FixedWidthType::TYPES[$name]) ? $name : null;
+    }
+
+    private function stdValueStorage(array $info): string
+    {
+        return isset($info['valueStorage']) ? FixedWidthType::TYPES[$info['valueStorage']]['cpp'] : $info['type'];
     }
 
     private function stdVectorInfo(array $value): array
     {
-        return [
+        $element = $this->getStdContainerElementType($this->stdValueStorage($value), $value['class']);
+        return $value + [
             'kind' => 'vector',
-            'decl' => Type::STD_VECTOR . '<' . $this->getStdContainerElementType($value['type'], $value['class']) . '>',
-            'type' => $value['type'],
-            'class' => $value['class'],
+            'decl' => Type::STD_VECTOR . '<' . $element . '>',
             'size' => null,
         ];
     }
 
-    private function stdMapInfo(string $kind, string $key, array $value): array
+    private function stdMapInfo(string $kind, string $key, array $value, ?string $keyStorage = null): array
     {
-        return [
+        if ($keyStorage !== null) {
+            $value['keyStorage'] = $keyStorage;
+        }
+        return $value + [
             'kind' => $kind,
-            'decl' => $this->getStdMapDecl(Type::stdContainerType($kind), $key, $value['type'], $value['class']),
-            'type' => $value['type'],
-            'class' => $value['class'],
+            'decl' => $this->getStdMapDecl(
+                Type::stdContainerType($kind),
+                $keyStorage === null ? $key : FixedWidthType::TYPES[$keyStorage]['cpp'],
+                $this->stdValueStorage($value),
+                $value['class'],
+            ),
             'keyType' => $key,
         ];
     }
@@ -109,16 +134,15 @@ trait StdContainerTrait
             }
             $totalElements *= $dimension;
         }
-        $bytesPerElement = $this->getStdValueTypeBytes($typeInfo['type']);
+        $storage = $this->stdValueStorage($typeInfo);
+        $bytesPerElement = $this->getStdValueTypeBytes($typeInfo);
         if ($totalElements !== 0 && $totalElements > intdiv(PHP_INT_MAX, $bytesPerElement)) {
             $this->fatalError($owner, 'std::array dimensions exceed the supported storage size');
         }
 
-        return [
+        return $typeInfo + [
             'kind' => 'array',
-            'decl' => $this->getStdArrayDecl($typeInfo['type'], $dimensions, $typeInfo['class']),
-            'type' => $typeInfo['type'],
-            'class' => $typeInfo['class'],
+            'decl' => $this->getStdArrayDecl($storage, $dimensions, $typeInfo['class']),
             // Existing std::array lowering stores sizes inner-to-outer. Keep
             // that representation while exposing the canonical declaration
             // order explicitly for caches, diagnostics, and future consumers.
@@ -254,7 +278,7 @@ trait StdContainerTrait
         $info = $this->getStdContainerVarInfo($name);
         $default = $this->getStdContainerDefaultValueExpr($info['type'])
             ?? ($this->isNativeObjectClass($info['class'] ?? '') ? $this->nativeNull($info['class'])
-                : $this->getStdContainerElementType($info['type']) . '{}');
+                : $this->getStdContainerElementType($this->stdValueStorage($info)) . '{}');
         return "php::initializeStdContainer($ref, $default)";
     }
 
@@ -499,7 +523,7 @@ trait StdContainerTrait
         if ($info['kind'] === 'array') {
             $access = $this->parseStdArrayDimFetch($node);
             $present = $this->stdAccessDepth($node) === count($info['dimensions'])
-                ? $this->stdElementPresence($access, $native, $op)
+                ? $this->stdElementPresence($this->promoteStdValue($info, $access), $native, $op)
                 : ($op === self::OP_ISSET ? "((void) $access, true)" : "($access.size() != 0)");
         } else {
             if (($container = $this->stdContainerOperand($node->var)) === null) {
@@ -508,11 +532,11 @@ trait StdContainerTrait
             $ref = $this->stdContainerRef($container);
             $index = $this->stdIndex($info, $node->dim);
             if ($info['kind'] === 'vector') {
-                $test = $this->stdElementPresence('v.offsetGet(i)', $native, $op);
+                $test = $this->stdElementPresence($this->promoteStdValue($info, 'v.offsetGet(i)'), $native, $op);
                 $present = '[](const auto &v, php::Int i) { return i >= 0 && static_cast<size_t>(i) < v.size()'
                     . " && $test; }($ref, $index)";
             } else {
-                $test = $this->stdElementPresence('(*entry)', $native, $op);
+                $test = $this->stdElementPresence($this->promoteStdValue($info, '(*entry)'), $native, $op);
                 $present = '[](const auto &m, const auto &key) { auto *entry = m.findValue(key); '
                     . "return entry != nullptr && $test; }($ref, $index)";
             }
@@ -567,9 +591,12 @@ trait StdContainerTrait
         return $decl;
     }
 
-    protected function getStdValueTypeBytes(string $type): int
+    private function getStdValueTypeBytes(array $info): int
     {
-        return match ($type) {
+        if (isset($info['valueStorage'])) {
+            return FixedWidthType::TYPES[$info['valueStorage']]['bytes'];
+        }
+        return match ($info['type']) {
             Type::BOOL => 1,
             Type::INT, Type::FLOAT => 8,
             default => 16,
@@ -584,14 +611,16 @@ trait StdContainerTrait
         }
 
         $nestedSizes = array_slice($sizes, $accessLevel);
+        $storage = $this->stdValueStorage($info);
         return [
             'kind' => 'array',
-            'decl' => $this->getStdArrayDecl($info['type'], $nestedSizes, $info['class']),
+            'decl' => $this->getStdArrayDecl($storage, $nestedSizes, $info['class']),
             'type' => $info['type'],
             'class' => $info['class'],
+            'valueStorage' => $info['valueStorage'] ?? null,
             'sizes' => array_reverse($nestedSizes),
             'dimensions' => $nestedSizes,
-            'bytes' => array_product($nestedSizes) * $this->getStdValueTypeBytes($info['type']),
+            'bytes' => array_product($nestedSizes) * $this->getStdValueTypeBytes($info),
         ];
     }
 
@@ -806,7 +835,8 @@ trait StdContainerTrait
             return '([&](php::Var &' . $item . ') -> php::Var & { return ' . $item . ' = ' . $bigExpr . '; })('
                 . $arrayDimFetch . ')';
         }
-        return $arrayDimFetch . ' ' . $binaryOp . '= ' . $this->convertParsedStdValueExpr($info, $expr->expr, $rightExpr);
+        $rhs = $this->convertParsedStdValueExpr($info, $expr->expr, $rightExpr);
+        return $this->stdCompoundAssignment($info, $arrayDimFetch, $binaryOp, $rhs);
     }
 
     /** A literal RHS cannot change the key before the map lookup. */
@@ -862,7 +892,22 @@ trait StdContainerTrait
                 . $containerDimFetch . ')';
         }
         $rightExpr = $this->parseExpr($expr->expr);
-        return $containerDimFetch . ' ' . $binaryOp . '= ' . $this->convertParsedStdValueExpr($info, $expr->expr, $rightExpr);
+        $rhs = $this->convertParsedStdValueExpr($info, $expr->expr, $rightExpr);
+        return $this->stdCompoundAssignment($info, $containerDimFetch, $binaryOp, $rhs);
+    }
+
+    private function stdCompoundAssignment(array $info, string $left, string $op, string $right): string
+    {
+        if (!isset($info['valueStorage'])) {
+            return "$left $op= $right";
+        }
+        // Evaluate the RHS before borrowing a slot. Widen for arithmetic and narrow only the result.
+        $rhs = $this->genTmpVarName();
+        $slot = $this->genTmpVarName();
+        $value = $this->promoteStdValue($info, $slot);
+        $result = $this->castStdStorage($info['valueStorage'], "$value $op $rhs");
+        return "([&]({$info['type']} $rhs) { auto &$slot = $left; $slot = $result; return "
+            . $this->promoteStdValue($info, $slot) . "; }($right))";
     }
 
     protected function parseStdArrayDimFetch(Expr\ArrayDimFetch $expr): string
@@ -944,6 +989,7 @@ trait StdContainerTrait
             if ($node->byRef) {
                 $this->fatalError($node, 'Cannot use & with std container foreach');
             }
+            $info = $this->getStdContainerVarInfo($container);
             $sequence = $this->isStdVector($container) || $this->isStdArray($container);
             $code = '';
             if ($node->keyVar) {
@@ -956,12 +1002,14 @@ trait StdContainerTrait
                     $this->checkVar($node, $keyVar, $type);
                 }
                 $key = $sequence ? "$iterator - $ref.begin()" : "{$iterator}->first";
+                if (isset($info['keyStorage'])) {
+                    $key = "static_cast<php::Int>($key)";
+                }
                 $code .= $this->getIndent() . "$keyVar = $key;" . PHP_EOL . $write;
             }
 
             $write = '';
             if ($this->isTypedForeachTarget($node->valueVar)) {
-                $info = $this->getStdContainerVarInfo($container);
                 if (count($info['dimensions'] ?? []) > 1 || $this->isNativeObjectClass($info['class'] ?? '')) {
                     $this->fatalError($node, 'Cannot store a fixed array row or Native object in a typed PHP array');
                 }
@@ -973,6 +1021,9 @@ trait StdContainerTrait
                 $this->fatalError($node, 'Cannot assign value to std container foreach');
             }
             $value = $sequence ? "*$iterator" : "{$iterator}->second";
+            if (count($info['dimensions'] ?? []) <= 1) {
+                $value = $this->promoteStdValue($info, $value);
+            }
             $code .= $this->getIndent() . "$valueVar = $value;" . PHP_EOL . $write;
 
             return [$code, $this->parseForeachBody($node), $valueVar];
@@ -1012,7 +1063,10 @@ trait StdContainerTrait
                 && $this->stdAccessDepth($expr) < count($array['dimensions'])) {
                 $this->fatalError($expr, 'A Native array row cannot be converted to a PHP array');
             }
-            return $this->parseStdArrayDimFetch($expr);
+            $access = $this->parseStdArrayDimFetch($expr);
+            return !$forUpdate && !$this->isArrayDimFetchUpdate($expr)
+                && $this->stdAccessDepth($expr) === count($array['dimensions'])
+                ? $this->promoteStdValue($array, $access) : $access;
         }
 
         $info = $this->getStdContainerInfo($expr);
@@ -1057,7 +1111,7 @@ trait StdContainerTrait
             && $this->getNativeType($info['type']) === $info['type']) {
             $expr->setAttribute(self::ATTR_LOWERED_TYPE, $info['type']);
         }
-        return $access;
+        return $forUpdate || $this->isArrayDimFetchUpdate($expr) ? $access : $this->promoteStdValue($info, $access);
     }
 
     protected function parseStdContainerOffsetSet(Expr\ArrayDimFetch $expr, string $value): string
@@ -1080,13 +1134,17 @@ trait StdContainerTrait
         if ($this->isNull($expr) || ($actual !== $expected && $actual !== Type::VAR)) {
             $this->fatalError($expr, 'Std container key must have type ' . $expected);
         }
+        $storage = $info['keyStorage'] ?? null;
+        if (($field = $this->matchingStdField($expr, $storage)) !== null) {
+            return $field;
+        }
         $index = $this->parseExprAsValue($expr);
         if ($expected === Type::STR && $expr instanceof Expr\Variable
             && $this->hasLocalVar($index) && $this->getRawVarType($index) === Type::STR) {
             return $index;
         }
         if ($actual === Type::VAR || ($expected === Type::INT && $this->varIntTypes && $this->exprCanOverflowInt($expr))) {
-            return $this->checkedGenericValue($expected, '', $index);
+            return $this->castStdStorage($storage, $this->checkedGenericValue($expected, '', $index));
         }
         return $this->convertStdContainerKey($info, $index);
     }
@@ -1096,7 +1154,7 @@ trait StdContainerTrait
         if (($info['keyType'] ?? Type::INT) === Type::STR) {
             return $this->convertStringExpr($index);
         }
-        return $this->convertIntExpr($index);
+        return $this->castStdStorage($info['keyStorage'] ?? null, $this->convertIntExpr($index));
     }
 
     protected function getStdContainerDefaultValueExpr(string $type): ?string
@@ -1279,6 +1337,13 @@ trait StdContainerTrait
         }
         $className = ltrim($expr->class->toString(), '\\');
         if (strcasecmp($className, 'Type') === 0) {
+            if (($storage = $this->stdFixedWidthType($expr)) !== null) {
+                return [
+                    'type' => FixedWidthType::TYPES[$storage]['php'] === 'int' ? Type::INT : Type::FLOAT,
+                    'class' => null,
+                    'valueStorage' => $storage,
+                ];
+            }
             return [
                 'type' => match ($expr->name->name) {
                     'Int', 'Float', 'Bool', 'BigInt', 'BigFloat', 'Decimal' => $this->parseStdNativeType($expr, $owner),
@@ -1331,6 +1396,41 @@ trait StdContainerTrait
         return $declared ?? strtolower($class);
     }
 
+    private function castStdStorage(?string $storage, string $value): string
+    {
+        if ($storage === null) {
+            return $value;
+        }
+        $cpp = FixedWidthType::TYPES[$storage]['cpp'];
+        return "static_cast<$cpp>($value)";
+    }
+
+    private function promoteStdValue(array $info, string $value): string
+    {
+        return isset($info['valueStorage']) ? "static_cast<{$info['type']}>($value)" : $value;
+    }
+
+    /** Preserve normal property resolution and snapshot ordered operands before later side effects. */
+    private function matchingStdField(NodeAbstract $expr, ?string $storage, bool $ordered = false): ?string
+    {
+        if ($storage === null || !$expr instanceof Expr\PropertyFetch
+            || $this->context->getMaterializedExpression($expr) !== null) {
+            return null;
+        }
+        $cpp = FixedWidthType::TYPES[$storage]['cpp'];
+        $property = $this->findReadablePropertyDefinition($expr, true);
+        if ($property?->nativeStorageType !== $cpp || $property->getter !== null || $property->virtual) {
+            return null;
+        }
+        $field = $this->parsePropertyFetch($expr, $cpp);
+        if (!$ordered) {
+            return $field;
+        }
+        $tmp = $this->addTmpVar($cpp);
+        $this->addBeforeStmtLine("$tmp = $field;");
+        return $tmp;
+    }
+
     protected function convertStdValueExpr(array $info, NodeAbstract $expr): string
     {
         $class = $info['class'] ?? '';
@@ -1342,7 +1442,12 @@ trait StdContainerTrait
             return 'typephp_read_object_dim(' . $args[0] . ', ' . $args[1] . ', '
                 . $this->getLocalClassEntryPtr($class) . ')';
         }
-        return $this->convertParsedStdValueExpr($info, $expr, $this->parseExprAsValue($expr));
+        $storage = $info['valueStorage'] ?? null;
+        if (($field = $this->matchingStdField($expr, $storage)) !== null) {
+            return $field;
+        }
+        $value = $this->convertParsedStdValueExpr($info, $expr, $this->parseExprAsValue($expr));
+        return $this->castStdStorage($storage, $value);
     }
 
     protected function convertParsedStdValueExpr(array $info, NodeAbstract $expr, string $valueExpr): string
@@ -1399,11 +1504,15 @@ trait StdContainerTrait
 
     protected function parseOrderedStdInitializerValue(array $info, NodeAbstract $expr): string
     {
+        $storage = $info['valueStorage'] ?? null;
+        if (($field = $this->matchingStdField($expr, $storage, true)) !== null) {
+            return $field;
+        }
         $value = $this->materializeRefReturnAsValue(
             $expr,
             $this->parseOrderedOperand($expr, false),
         );
-        return $this->convertParsedStdValueExpr($info, $expr, $value);
+        return $this->castStdStorage($storage, $this->convertParsedStdValueExpr($info, $expr, $value));
     }
 
     /** @param list<string> $statements */
@@ -1458,9 +1567,11 @@ trait StdContainerTrait
             $statements[] = $var . '_ref.reserve(' . count($items) . ')';
         }
         foreach ($items as $index => $item) {
+            $storage = $info['keyStorage'] ?? null;
             $key = $item->key === null
-                ? (string) $index
-                : $this->convertStdContainerKey($info, $this->parseOrderedOperand($item->key, false));
+                ? $this->castStdStorage($storage, (string) $index)
+                : ($this->matchingStdField($item->key, $storage, true)
+                    ?? $this->convertStdContainerKey($info, $this->parseOrderedOperand($item->key, false)));
             $value = $this->parseOrderedStdInitializerValue($info, $item->value);
             $statements[] = $var . '_ref.offsetSet(' . $key . ', ' . $value . ')';
         }

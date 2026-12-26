@@ -4555,6 +4555,15 @@ abstract class CompilerBase implements PropertyAccessContext
         return $tmpVar;
     }
 
+    private function promoteUpdateResult(Expr $target, string $result): string
+    {
+        if ($target instanceof Expr\ArrayDimFetch && ($info = $this->stdElementInfo($target)) !== null) {
+            return $this->promoteStdValue($info, $result);
+        }
+        $property = $this->getNativePropertyDef($target);
+        return $property === null ? $result : $this->promoteNativeObjectPropertyValue($property, $result);
+    }
+
     protected function parsePreInc(Expr\PreInc $expr): string
     {
         if ($this->getTypedArrayAccessDefinition($expr->var) !== null) {
@@ -4581,10 +4590,7 @@ abstract class CompilerBase implements PropertyAccessContext
             $this->errorUndefinedVariable($expr->var);
         }
         $result = '++' . $var;
-        $property = $this->getNativePropertyDef($expr->var);
-        return $property === null
-            ? $result
-            : $this->promoteNativeObjectPropertyValue($property, $result);
+        return $this->promoteUpdateResult($expr->var, $result);
     }
 
     /**
@@ -5016,10 +5022,7 @@ abstract class CompilerBase implements PropertyAccessContext
                 $this->fatalError($expr, "Cannot use {$opName} on {$type}. Use " . ($op === '+' ? '+= 1' : '-= 1') . ' instead (Big* types are immutable).');
             }
             $result = $var . str_repeat($op, 2);
-            $property = $this->getNativePropertyDef($expr->var);
-            return $property === null
-                ? $result
-                : $this->promoteNativeObjectPropertyValue($property, $result);
+            return $this->promoteUpdateResult($expr->var, $result);
         }
         if ($this->isStaticPropertyFetch($expr->var)) {
             $native = $this->parseNativeStaticPropertyFetch($expr->var);
@@ -5075,10 +5078,7 @@ abstract class CompilerBase implements PropertyAccessContext
             $this->errorUndefinedVariable($expr->var);
         }
         $result = '--' . $var;
-        $property = $this->getNativePropertyDef($expr->var);
-        return $property === null
-            ? $result
-            : $this->promoteNativeObjectPropertyValue($property, $result);
+        return $this->promoteUpdateResult($expr->var, $result);
     }
 
     protected function parsePrint(Expr\Print_ $expr): string

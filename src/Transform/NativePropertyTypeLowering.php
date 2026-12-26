@@ -12,6 +12,7 @@ use PhpParser\Node;
 use PhpParser\Node\Stmt;
 use PhpParser\NodeAbstract;
 use TypePhp\Exception\SyntaxError;
+use TypePhp\Syntax\FixedWidthType;
 
 /**
  * Preserve PHP's scalar type system while selecting a narrower C++ field for
@@ -20,18 +21,6 @@ use TypePhp\Exception\SyntaxError;
 final class NativePropertyTypeLowering
 {
     public const string STORAGE_TYPE_ATTRIBUTE = 'typephpNativePropertyStorageType';
-
-    /** @var array<string, array{php: string, cpp: string}> */
-    private const array TYPES = [
-        'int8' => ['php' => 'int', 'cpp' => 'int8_t'],
-        'int16' => ['php' => 'int', 'cpp' => 'int16_t'],
-        'int32' => ['php' => 'int', 'cpp' => 'int32_t'],
-        'uint8' => ['php' => 'int', 'cpp' => 'uint8_t'],
-        'uint16' => ['php' => 'int', 'cpp' => 'uint16_t'],
-        'uint32' => ['php' => 'int', 'cpp' => 'uint32_t'],
-        'uint64' => ['php' => 'int', 'cpp' => 'uint64_t'],
-        'float32' => ['php' => 'float', 'cpp' => 'float'],
-    ];
 
     public static function lowerClass(Stmt\Class_ $class): void
     {
@@ -48,6 +37,18 @@ final class NativePropertyTypeLowering
                     $param->type = self::lowerDeclaration($param, $param->type);
                 }
             }
+        }
+    }
+
+    public static function validateDeclaration(Node $node): void
+    {
+        $type = match (true) {
+            $node instanceof Node\FunctionLike => $node->getReturnType(),
+            $node instanceof Stmt\Enum_ => $node->scalarType,
+            default => $node->type,
+        };
+        if (($name = self::findFixedType($type)) !== null) {
+            throw new SyntaxError("Fixed-width type {$name} is only allowed on Native properties and in C++ Std containers");
         }
     }
 
@@ -71,39 +72,33 @@ final class NativePropertyTypeLowering
             );
         }
 
-        $mapping = self::TYPES[$fixedType];
+        $mapping = FixedWidthType::TYPES[$fixedType];
         $declaration->setAttribute(self::STORAGE_TYPE_ATTRIBUTE, $mapping['cpp']);
         return new Node\Identifier($mapping['php'], $type->getAttributes());
     }
 
     private static function findFixedType(?NodeAbstract $type): ?string
     {
-        return self::findType($type, self::TYPES);
-    }
-
-    /** @param array<string, mixed> $types */
-    private static function findType(?NodeAbstract $type, array $types): ?string
-    {
         if ($type === null) {
             return null;
         }
         if ($type instanceof Node\NullableType) {
-            return self::findType($type->type, $types);
+            return self::findFixedType($type->type);
         }
         if ($type instanceof Node\UnionType || $type instanceof Node\IntersectionType) {
             foreach ($type->types as $member) {
-                $matchedType = self::findType($member, $types);
+                $matchedType = self::findFixedType($member);
                 if ($matchedType !== null) {
                     return $matchedType;
                 }
             }
             return null;
         }
-        if (!$type instanceof Node\Name && !$type instanceof Node\Identifier) {
+        if ((!$type instanceof Node\Name || !$type->isUnqualified()) && !$type instanceof Node\Identifier) {
             return null;
         }
 
         $name = strtolower($type->toString());
-        return isset($types[$name]) ? $name : null;
+        return isset(FixedWidthType::TYPES[$name]) ? $name : null;
     }
 }

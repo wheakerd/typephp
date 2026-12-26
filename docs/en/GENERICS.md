@@ -2,6 +2,8 @@
 
 Use generics in TypePHP AOT source files. PHP files read directly by ZendVM or OPcache must use PHP syntax. Type arguments are mandatory. The name must touch `<`. Spaces inside the angle brackets are fine.
 
+[C++ Std containers](STD_CONTAINERS.md) support fixed-width storage. For example, `std::map<uint16, float32>` stores unsigned 16-bit keys and single-precision values. Only values can use `float32`. Neither `std::list` nor `std::dict` supports fixed-width types. Parameter and return types must match the complete container type. You are responsible for range, signedness and precision when converting numbers.
+
 ```php
 function identity(std::vector<int> $items): std::vector<int> {
     return $items;
