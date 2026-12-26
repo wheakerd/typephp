@@ -66,6 +66,8 @@ content hashes so changes to those inputs remain visible.
   including delimiter searches, byte offsets and prefix checks.
 - [row-functions/](row-functions/README.md) measures 24 loops applying
   array functions, strict membership tests and numeric bounds to each row.
+- [object-rows/](object-rows/README.md) measures 24 loops with property
+  arithmetic, conditional reads, nested fields and method calls.
 
 `opcode-workers/` records end-to-end opcode worker measurements and a reproducible
 comparison with the previous per-file process model.

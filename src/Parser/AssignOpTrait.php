@@ -1413,6 +1413,69 @@ trait AssignOpTrait
             . ' ? ' . $partial . ' : ' . $fallback . ')';
     }
 
+    private function tryAccumulateProperties(Expr $value, string $total): ?string
+    {
+        if (!$this->context->inContinuableLoop || $this->debug || $this->isNanoMode() || $this->isWasiTarget()
+            || $this->bigintTypes || $this->decimalTypes || $this->context->getMaterializedExpression($value) !== null) {
+            return null;
+        }
+        if (($value instanceof Expr\BinaryOp\Plus || $value instanceof Expr\BinaryOp\Minus || $value instanceof Expr\BinaryOp\Mul)
+            && $this->propertyProbeReceiver($value->left) !== null && $this->canSnapshotField($value->left)
+            && $this->propertyProbeReceiver($value->right) !== null && $this->canSnapshotField($value->right)) {
+            // Snapshot each getter once, in PHP evaluation order. Overflow at
+            // either operation must replay the arithmetic on the same values.
+            $a = $this->parseOrderedOperand($value->left, true, true);
+            $b = $this->parseOrderedOperand($value->right, true, true);
+            [$op, $check] = match (true) {
+                $value instanceof Expr\BinaryOp\Plus => ['+', 'intAddOverflow'],
+                $value instanceof Expr\BinaryOp\Minus => ['-', 'intSubOverflow'],
+                default => ['*', 'intMulOverflow'],
+            };
+            $result = $this->addTmpVar(Type::INT);
+            $dynamic = $this->emitDynamicNumericBinaryOp($a, $b, $op, $value->left, $value->right);
+            $lhs = $a . '.const_ptr()';
+            $rhs = $b . '.const_ptr()';
+            return '(Z_TYPE_P(' . $lhs . ') == IS_LONG && Z_TYPE_P(' . $rhs . ') == IS_LONG'
+                . ' && !php::detail::' . $check . '(Z_LVAL_P(' . $lhs . '), Z_LVAL_P(' . $rhs . '), &' . $result . ')'
+                . ' && !php::detail::intAddOverflow(' . $total . ', ' . $result . ', &' . $result . ')'
+                . ' ? ' . $result . ' : typephp_int_add(' . $total . ', ' . $dynamic . '))';
+        }
+        $addend = $this->propertyAddend($value);
+        return $addend === null ? null : 'typephp_int_add(' . $total . ', ' . $this->captureDynamicOperand($addend) . ')';
+    }
+
+    /** Keep the selected field owned until the integer addition completes. */
+    private function propertyAddend(Expr $value): ?string
+    {
+        if ($value instanceof Expr\ArrayDimFetch && $value->var instanceof Expr\PropertyFetch
+            && $this->isNestedFieldRead($value)) {
+            return $this->copyNestedField($value);
+        }
+        if ($value instanceof Expr\BinaryOp\Coalesce && $value->left instanceof Expr\PropertyFetch
+            && $this->propertyProbeReceiver($value->left) !== null && $this->propertyProbeReceiver($value->right) !== null
+            && ($args = $this->coalesceReadArguments($value)) !== null) {
+            // Finish the BP_VAR_IS read before evaluating the fallback. A
+            // getter can change the receiver or throw even on a null result.
+            $tmp = $this->genTmpVarName();
+            return '[&]() -> php::Var { php::detail::ValueCapture ' . $tmp . '{typephp_field_or(nullptr, '
+                . $args . ')}; if (!' . $tmp . '.value.isNull()) return std::move(' . $tmp . '.value); return typephp_copy_property('
+                . $this->propertyProbeArguments($value->right) . '); }()';
+        }
+        if ($value instanceof Expr\Ternary && $value->if instanceof Expr\PropertyFetch
+            && $value->else instanceof Node\Scalar\Int_ && $this->isNativeIntegerValue($value->else)
+            && $this->propertyProbeReceiver($value->if) !== null && $this->propertyProbeReceiver($value->cond) !== null
+            && ($condition = $this->tryFieldCast($value->cond, Type::BOOL)) !== null) {
+            return '((' . $condition . ') ? typephp_copy_property(' . $this->propertyProbeArguments($value->if)
+                . ') : php::Var(' . $this->parseIdentifier($value->else) . '))';
+        }
+        if (($value instanceof Expr\BinaryOp\Plus || $value instanceof Expr\BinaryOp\Minus || $value instanceof Expr\BinaryOp\Mul)
+            && $this->propertyProbeReceiver($value->left) !== null
+            && $value->right instanceof Node\Scalar\Int_ && $this->isNativeIntegerValue($value->right)) {
+            return $this->parseExprAsValue($value);
+        }
+        return null;
+    }
+
     protected function parseAssignOp(Expr\AssignOp $node, string $op): string
     {
         $this->assertImmutableMutationTarget($node->var);
@@ -1562,6 +1625,10 @@ trait AssignOpTrait
             ? $this->copyStdElementProperty($node->expr) : null;
         $addType = $op === '+=' && $node->var instanceof Expr\Variable
             ? $this->getNativeScalarOperandType($node->var, $var) : null;
+        if ($addType === Type::INT && $node->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
+            && ($sum = $this->tryAccumulateProperties($node->expr, $var)) !== null) {
+            return $var . ' = ' . $sum;
+        }
         if ($addType === Type::INT && $node->expr instanceof Expr\PropertyFetch
             && ($site = $this->integerPropertyArraySite($node->expr)) !== null) {
             return $var . ' = ' . $site[0] . '.addAt(' . $var . ', ' . $site[1] . ')';
