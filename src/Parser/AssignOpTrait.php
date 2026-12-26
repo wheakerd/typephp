@@ -1609,10 +1609,10 @@ trait AssignOpTrait
             && !$this->canUpdateKnownArraySlotInPlace($node, $op)
         ) {
             $base = $node->var->var;
-            $counter = ($op === '+=' || $op === '-=') && $this->usesNativeScalarStorage(Type::INT)
+            $isCounterUpdate = ($op === '+=' || $op === '-=') && $this->usesNativeScalarStorage(Type::INT)
                 && !$this->bigintTypes && !$this->decimalTypes
                 && ($node->var->dim instanceof Expr\ArrayDimFetch || $node->expr instanceof Expr\ArrayDimFetch);
-            $consume = ($op === '.=' || $counter) && $node->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
+            $consume = ($op === '.=' || $isCounterUpdate) && $node->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
                 && !$this->isWasiTarget() && $base instanceof Variable && is_string($base->name)
                 && !$this->isSuperGlobal($base->name)
                 && $this->getDirectArrayOperandType($base, $this->parseIdentifier($base)) === Type::ARRAY;
