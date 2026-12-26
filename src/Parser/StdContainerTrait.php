@@ -901,13 +901,7 @@ trait StdContainerTrait
         if (!isset($info['valueStorage'])) {
             return "$left $op= $right";
         }
-        // Evaluate the RHS before borrowing a slot. Widen for arithmetic and narrow only the result.
-        $rhs = $this->genTmpVarName();
-        $slot = $this->genTmpVarName();
-        $value = $this->promoteStdValue($info, $slot);
-        $result = $this->castStdStorage($info['valueStorage'], "$value $op $rhs");
-        return "([&]({$info['type']} $rhs) { auto &$slot = $left; $slot = $result; return "
-            . $this->promoteStdValue($info, $slot) . "; }($right))";
+        return $this->fixedWidthCompoundAssignment($info['type'], $this->stdValueStorage($info), $left, $op, $right);
     }
 
     protected function parseStdArrayDimFetch(Expr\ArrayDimFetch $expr): string

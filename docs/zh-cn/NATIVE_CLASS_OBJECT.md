@@ -281,7 +281,9 @@ final class InvalidContext
 
 定宽标量名称只允许用于 `#[Native]` 类的属性（包括提升的构造器属性）和 [C++ Std 容器](STD_CONTAINERS.md)。定宽属性必须直接声明，不能组合为可空或复合类型。普通类属性、非提升参数、独立返回类型和回调签名中使用这些名称会在编译期报错。定宽整数和 `float32` 在 PHP 表达式及 ZendVM 边界分别使用 `int` 和 `float`，赋值或复制时可能发生溢出、符号变化或精度丢失，开发者须自行保证正确性。布局仍遵循 C++ 的自然对齐和尾部填充，TypePHP 不生成 packed class。仅包含标量字段且没有多态机制的 Native Class，其 payload 布局和尺寸与生成的 C++ class 一致；Native Heap 的 GC header 位于 payload 之前，不计入 C++ 对象尺寸。
 
-定宽字段的读写通过普通 C++ 赋值完成，底层使用隐式转换，不生成窄化花括号初始化。`uint64` 字段存为 `uint64_t`，但 `php::Int` 是有符号 64 位整数，无法无损表达 `[2^63, 2^64 - 1]` 区间的 PHP 表达式，且负数写入无符号字段后按二进制补码回读会得到负值。溢出、截断和符号解释的风险由开发者自行承担；需要完整无符号 64 位语义时请使用其他存储方案。
+定宽整数的复合赋值与普通表达式使用相同的有符号 `int` 运算。原生类的实例属性、静态属性和 Std 容器元素都会先按 `int` 计算，再将结果转换为声明的存储类型。例如，`uint64` 属性 `$item->id` 的值为 `7` 时，执行 `$item->id %= -3` 得到 `1`，与 `$item->id % -3` 相同。写回时仍可能发生截断、溢出或符号变化。参见[定宽复合运算回归](../../tests/compiler/native-class/fixed-width-compound.phpt)。
+
+`uint64` 字段存为 `uint64_t`，但 `php::Int` 是有符号 64 位整数，无法无损表达 `[2^63, 2^64 - 1]` 区间的 PHP 表达式，且负数写入无符号字段后按二进制补码回读会得到负值。溢出、截断和符号解释的风险由开发者自行承担；需要完整无符号 64 位语义时请使用其他存储方案。
 
 PHP 本身不允许将 `resource` 写成属性类型；TypePHP 中的 stream resource 应使用已有的 `Stream` 伪类型声明。`void`、`never`、`callable` 等 PHP 本身禁止用于属性声明的类型，在 Native Class 中同样禁止。
 
@@ -838,8 +840,11 @@ $point->toRef();                        // FatalError
 php_app__point *php_create_point();
 ```
 
-非 nullable class 参数在函数入口执行一次空指针检查。确定非空的成员访问不应重复检查。
-nullable class 必须使用 `?Point`，使用相同指针表示，`nullptr` 表示 `null`。
+PHP 实现的非空对象参数在函数入口检查。外部 C++ 实现由调用方检查参数和返回值。已证明非空的成员访问无需重复检查。
+
+继承时，方法可以放宽参数的可空性、收窄返回值的可空性。可读写属性必须保持父类的可空性。直接写 `null` 到非空属性会编译报错。间接写入空指针会在写入前抛出 `Error`，右值只求值一次，原值不变。参见[非空约束回归](../../tests/compiler/native-class/non-null-contracts.phpt)。
+
+可空类型必须显式写为 `?Point`，底层仍使用指针，`nullptr` 表示 `null`。
 `Point $value = null` 这种隐式 nullable 声明不支持，必须写为 `?Point $value = null`。
 `Point|null`、其他 union/intersection、Native variadic 参数以及 Native 引用返回均不支持。
 参数和返回值必须显式声明具体 Native Class（或其 nullable 形式），不能通过 `mixed`、

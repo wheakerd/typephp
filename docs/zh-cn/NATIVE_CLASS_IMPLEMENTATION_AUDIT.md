@@ -41,7 +41,7 @@
 | 仅 `any` 属性允许取 PHP 引用 | Native property reference lowering | `any-property-reference.phpt` 及 mixed/fixed property 负向测试 | 已验证 |
 | Native 属性不支持 `unset()` | property unset validator | `testRejectsUnsetOnNativeObjectProperties` | 已验证 |
 | readonly 属性不支持 | Native declaration validator | `testRejectsReadonlyPropertyUntilNativeWriteStateIsImplemented` | 已验证 |
-| Box/Std Container 不能嵌入字段 | Native field validator | Box/Std Container property 负向测试 | 已验证 |
+| 禁止 Box 字段，支持强类型 Std 容器实例及静态属性 | Native field validator | `instance-std-containers.phpt`、`static-std-containers.phpt` | 已验证 |
 
 ## 4. 身份、空值与调用 ABI
 
@@ -50,6 +50,9 @@
 | `$a = $b` 只复制指针并共享对象身份 | Native pointer local representation | `parameter-semantics.phpt` | 已验证 |
 | Native 参数和返回必须显式声明具体类 | call argument/return boundary validation | untyped/mixed/interface 参数与返回负向测试 | 已验证 |
 | 普通 Native 参数非空，`?Class` 才可为空 | function entry/return checks | `non-null-parameter.phpt`、`nullable-signatures.phpt`、`return-nullability.phpt` | 已验证 |
+| 非空属性写入和继承可空性 | 属性赋值和重写签名检查 | `non-null-contracts.phpt`、`NativeStubCompilationTest` | 已验证 |
+| 外部 C++ 参数和返回值遵守非空声明 | 直接调用和虚方法转发检查 | `NativeStubCompilationTest` | 已验证 |
+| 定宽整数复合赋值先按 `int` 计算再写回 | `fixedWidthCompoundAssignment` | `fixed-width-compound.phpt` | 已验证 |
 | Native 参数、返回和变量禁止 `&` | reference boundary validation | reference parameter/return/assignment/function/method 负向测试 | 已验证 |
 | Native variadic、union/intersection signature 不支持 | signature validation | variadic/union/null-union 负向测试 | 已验证 |
 | `unset($object)`/`$object = null` 只清当前 pointer slot | Native root slot lowering | `unset-alias.phpt` | 已验证 |

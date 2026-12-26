@@ -40,7 +40,7 @@ Code alone, documentation alone, or "no failure currently observed" does not cou
 | Only `any` properties may take PHP references | Native property reference lowering | `any-property-reference.phpt` and mixed/fixed property negative tests | Verified |
 | `unset()` not supported on Native properties | property unset validator | `testRejectsUnsetOnNativeObjectProperties` | Verified |
 | readonly properties not supported | Native declaration validator | `testRejectsReadonlyPropertyUntilNativeWriteStateIsImplemented` | Verified |
-| Box/Std Container cannot be embedded in fields | Native field validator | Box/Std Container property negative tests | Verified |
+| Box fields are rejected. Typed Std containers are supported in instance and static properties | Native field validator | `instance-std-containers.phpt`, `static-std-containers.phpt` | Verified |
 
 ## 4. Identity, nullability, and call ABI
 
@@ -49,6 +49,9 @@ Code alone, documentation alone, or "no failure currently observed" does not cou
 | `$a = $b` only copies the pointer and shares object identity | Native pointer local representation | `parameter-semantics.phpt` | Verified |
 | Native parameters and returns must explicitly declare concrete classes | call argument/return boundary validation | untyped/mixed/interface parameter and return negative tests | Verified |
 | Ordinary Native parameters are non-null; only `?Class` may be null | function entry/return checks | `non-null-parameter.phpt`, `nullable-signatures.phpt`, `return-nullability.phpt` | Verified |
+| Non-null field writes and override nullability | Property assignment and override checks | `non-null-contracts.phpt`, `NativeStubCompilationTest` | Verified |
+| External C++ arguments and results respect non-null declarations | Direct calls and virtual forwarding | `NativeStubCompilationTest` | Verified |
+| Fixed-width integer compound assignments compute as `int` before storage | `fixedWidthCompoundAssignment` | `fixed-width-compound.phpt` | Verified |
 | `&` forbidden on Native parameters, returns, and variables | reference boundary validation | reference parameter/return/assignment/function/method negative tests | Verified |
 | Native variadic, union/intersection signatures not supported | signature validation | variadic/union/null-union negative tests | Verified |
 | `unset($object)`/`$object = null` only clear the current pointer slot | Native root slot lowering | `unset-alias.phpt` | Verified |

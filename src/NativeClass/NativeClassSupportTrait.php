@@ -2610,6 +2610,12 @@ trait NativeClassSupportTrait
                         array_slice($slotFunction->argInfoList, 0, $arity),
                     );
                     $methodFunction = $method->functionDef;
+                    // A call through a PHP base declaration may dispatch to a C++ override.
+                    if ($methodFunction->stub && !$slotFunction->stub) {
+                        foreach ($args as $index => $argument) {
+                            $args[$index] = $this->checkNativeStubArgument($methodFunction->argInfoList[$index], $argument);
+                        }
+                    }
                     if ($this->nativeContainerResultType($slotFunction) !== null) {
                         array_unshift($args, 'typephp_result');
                     }
@@ -2626,8 +2632,9 @@ trait NativeClassSupportTrait
                         . '(' . $this->getNativeMethodParameterDeclarations($slotFunction, $arity) . ') {' . PHP_EOL;
                     $call = 'this->' . $this->getNativeObjectMethodCppName($method->name)
                         . '(' . implode(', ', $args) . ')';
+                    $call = $this->externalNativeCall($class, $call, $method->name);
                     $code .= '    ' . ($returnType === Type::VOID ? '' : 'return ')
-                        . $this->externalNativeCall($class, $call, $method->name) . ';' . PHP_EOL;
+                        . $this->checkNativeStubResult($methodFunction, $call) . ';' . PHP_EOL;
                     $code .= '}' . PHP_EOL . PHP_EOL;
                 }
             }

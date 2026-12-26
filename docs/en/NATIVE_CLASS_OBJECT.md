@@ -267,7 +267,9 @@ Type declarations are used to determine the C++ field layout at compile time. Th
 
 Fixed-width scalar names are valid only on `#[Native]` properties (including promoted constructor properties) and in [C++ Std containers](STD_CONTAINERS.md). Declare these fields directly without nullable or composite types. Ordinary properties, non-promoted parameters, standalone returns and callback signatures reject these types at compile time. In PHP expressions and at the Zend VM boundary, fixed-width integers become `int` and `float32` becomes `float`. You are responsible for preventing overflow, sign changes and precision loss when assigning or copying values. Natural C++ alignment and tail padding still apply; TypePHP does not emit packed classes. A flat Native Class containing only scalar fields has the same payload layout and size as its generated C++ class. The Native Heap keeps its GC header immediately before that payload, outside the C++ object size.
 
-Fixed-width fields are read and written with ordinary C++ assignments relying on implicit conversion; no narrowing brace initialization is emitted. A `uint64` field uses `uint64_t` storage, while `php::Int` is a signed 64-bit integer and cannot represent PHP expression values in `[2^63, 2^64 - 1]` without loss. Writing a negative value to an unsigned field and reading it back yields the two's-complement signed interpretation. Overflow, truncation, and sign interpretation are the developer's responsibility; use another storage strategy when full unsigned 64-bit semantics are required.
+Compound assignments on fixed-width integers use the same signed `int` arithmetic as ordinary expressions. Native instance properties, static properties and Std container elements convert the result back to the declared storage type only after computing it. For example, if the `uint64` property `$item->id` holds `7`, then `$item->id %= -3` stores `1`, just as `$item->id % -3` evaluates to `1`. Conversion on write can still truncate a value, overflow or change its sign. See the [fixed-width compound assignment test](../../tests/compiler/native-class/fixed-width-compound.phpt).
+
+A `uint64` field uses `uint64_t` storage, while `php::Int` is a signed 64-bit integer and cannot represent PHP expression values in `[2^63, 2^64 - 1]` without loss. Writing a negative value to an unsigned field and reading it back yields the two's-complement signed interpretation. Overflow, truncation, and sign interpretation are the developer's responsibility; use another storage strategy when full unsigned 64-bit semantics are required.
 
 PHP itself does not allow `resource` as a property type; stream resources in TypePHP should be declared with the existing `Stream` pseudo-type. Types that PHP itself forbids in property declarations, such as `void`, `never`, and `callable`, are likewise forbidden in Native Class.
 
@@ -815,8 +817,11 @@ Returning a Native Object returns a pointer:
 php_app__point *php_create_point();
 ```
 
-Non-nullable class parameters perform one null-pointer check at function entry. Definitely-non-null member accesses should not be checked repeatedly.
-nullable classes must use `?Point`, using the same pointer representation, with `nullptr` denoting `null`.
+PHP implementations check non-null object parameters on entry. Calls into external C++ implementations check arguments and results at the call site. Proven non-null member accesses need no repeated check.
+
+Overrides may widen parameter nullability and narrow return nullability. Read-write properties must retain the parent’s nullability. Assigning a literal `null` to a non-null property fails at compile time. An indirect null raises `Error` before the write. The right operand is evaluated once and the previous value is preserved. See the [non-null regression test](../../tests/compiler/native-class/non-null-contracts.phpt).
+
+Declare a nullable type explicitly as `?Point`. It uses the same pointer representation, with `nullptr` denoting `null`.
 The implicit nullable declaration `Point $value = null` is not supported; it must be written as `?Point $value = null`.
 `Point|null`, other unions/intersections, Native variadic parameters, and Native reference returns are not supported.
 Parameters and return values must explicitly declare a concrete Native Class (or its nullable form), and cannot be passed through a `mixed`, `object`, or Interface carrier.

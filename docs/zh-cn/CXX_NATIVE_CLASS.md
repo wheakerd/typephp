@@ -272,6 +272,8 @@ static_assert(std::is_object_v<Field> && std::is_nothrow_destructible_v<Field>);
 
 ## 4. 生命周期与异常边界
 
+对于从 TypePHP 发起的 C++ 调用，`tpc` 在进入外部实现前检查无法证明非空的对象实参，包括构造函数参数。若实现为声明返回 `Item` 的函数或方法返回 `nullptr`，调用方会立即抛出 `Error`。允许返回空指针时，应在 stub 中声明 `?Item`。这些检查保留原生指针类型。C++ 代码直接调用其他 C++ 代码时，由实现者自行遵守约定。
+
 第 4.1、4.2 节规定 C++ Native Class 的生命周期。第 4.3 节的外部调用异常处理适用于两类 Native stub。
 
 ### 4.1 构造与发布

@@ -7361,6 +7361,19 @@ CODE;
     ): void {
         parent::finalizeClassDeclarationExpressions($class);
 
+        // Stub bodies skip parseClass(), but ordinary Native stubs can still override a PHP or stub base.
+        if ($class instanceof Node\Stmt\Class_ && $this->classDef->nativeStub !== null && $this->classDef->extends !== '') {
+            $this->checkPropertyOverride($class);
+            foreach ($this->classDef->methods as $method) {
+                if ($method->node !== null) {
+                    $this->method = $method->name;
+                    $this->methodDef = $method;
+                    $this->checkParentMethodCanBeOverridden($method->node, $method->name);
+                }
+            }
+            $this->resetMethod();
+        }
+
         if ($class instanceof Node\Stmt\Trait_ || $this->classDef->usedTraits === []) {
             return;
         }
@@ -8497,11 +8510,15 @@ CODE;
             );
         }
 
-        if ($functionDef->returnTypeKeyword === 'static') {
-            return [['kind' => 'isStatic', 'class' => $declaringClass]];
-        }
-        if ($returnType === Type::OBJECT && $returnClass !== '') {
-            return [['kind' => 'instanceof', 'class' => $returnClass]];
+        if ($functionDef->returnTypeKeyword === 'static' || ($returnType === Type::OBJECT && $returnClass !== '')) {
+            $types = $functionDef->returnTypeKeyword === 'static'
+                ? [['kind' => 'isStatic', 'class' => $declaringClass]]
+                : [['kind' => 'instanceof', 'class' => $returnClass]];
+            // ?NativeClass uses a pointer and a separate nullable flag, without a union typeCheck.
+            if ($functionDef->returnNullable) {
+                $types[] = ['kind' => 'isNull'];
+            }
+            return $types;
         }
 
         $declaredType = strtolower($returnTypeStr);
@@ -8677,6 +8694,9 @@ CODE;
         }
 
         $declaredClass = $arg->declaredClass ?: $arg->class;
+        if ($arg->type === Type::OBJECT && $arg->nullable && $this->isNativeObjectClass($declaredClass)) {
+            return [['kind' => 'instanceof', 'class' => $declaredClass], ['kind' => 'isNull']];
+        }
         // Typed-ref is a native ABI detail. Signature compatibility is based
         // on the PHP value type plus the independently checked byRef flag.
         return match (Type::getReferencedType($arg->type)) {
@@ -9266,6 +9286,7 @@ CODE;
                     }
                     if ($childProp->type !== $parentProp->type
                         || $childProp->class !== $parentProp->class
+                        || ($childProp->nullable !== $parentProp->nullable && $this->isNativeObjectClass($parentProp->class))
                         || $childProp->nativeStorageType !== $parentProp->nativeStorageType
                         || $childProp->stdContainer !== $parentProp->stdContainer
                         || $childProp->typedArray !== $parentProp->typedArray

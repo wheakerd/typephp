@@ -592,7 +592,7 @@ trait MethodCallTrait
         $call = ($static ? '' : 'this_.') . $this->getNativeObjectCppName($owner) . '::'
             . $this->getNativeObjectMethodCppName($method) . '('
             . $this->nativeResultArguments($expr, $function, $args) . ')';
-        return $this->externalNativeCall($owner, $call, $method);
+        return $this->checkNativeStubResult($function, $this->externalNativeCall($owner, $call, $method));
     }
 
     protected function parseParentMethodCall(Expr\StaticCall $expr): string
@@ -1097,7 +1097,10 @@ trait MethodCallTrait
                     . $this->getNativeObjectMethodCppName($methodName);
                 $args = $this->parseNativeCallArgs($expr->args, $nativeFunc, materializeTrailingDefaults: true);
                 $call .= '(' . $this->nativeResultArguments($expr, $nativeFunctionDef, $args) . ')';
-                return $this->externalNativeCall($declaringClass, $call, $methodName);
+                return $this->checkNativeStubResult(
+                    $nativeFunctionDef,
+                    $this->externalNativeCall($declaringClass, $call, $methodName),
+                );
             }
             // Method calls are allowed on references: use a native call when class info is available, otherwise a dynamic call
             if (!$this->checkArgType($type, Type::OBJECT) and $type !== Type::REF) {

@@ -2,7 +2,10 @@
 
 namespace TypePhp\NativeClass;
 
+use PhpParser\NodeAbstract;
+use TypePhp\Entity\ArgInfo;
 use TypePhp\Entity\ClassDef;
+use TypePhp\Entity\FunctionDef;
 use TypePhp\Entity\PropertyDef;
 
 /** Generate the ABI shared by TypePHP translation units and external C++ implementations. */
@@ -45,6 +48,26 @@ trait NativeStubGenerator
             }
         }
         return $code;
+    }
+
+    // External implementations have no generated entry checks or return statements.
+    // Keep the concrete pointer type and evaluate each expression exactly once.
+    protected function checkNativeStubArgument(ArgInfo $parameter, string $value, ?NodeAbstract $source = null): string
+    {
+        $class = $parameter->declaredClass ?: $parameter->class;
+        if ($parameter->nullable || !$this->isNativeObjectClass($class)
+            || ($source !== null && $this->isNativeObjectExpressionKnownNonNull($source))) {
+            return $value;
+        }
+        return $this->requireNativeValue($class, $value);
+    }
+
+    protected function checkNativeStubResult(FunctionDef $function, string $call): string
+    {
+        if ($function->stub && !$function->returnNullable && $this->isNativeObjectClass($function->returnClass)) {
+            return $this->requireNativeValue($function->returnClass, $call);
+        }
+        return $call;
     }
 
     protected function externalNativeCall(ClassDef $class, string $call, string $method): string

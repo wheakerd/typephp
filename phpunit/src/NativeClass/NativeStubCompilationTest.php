@@ -68,6 +68,90 @@ PHP;
         self::assertStringNotContainsString('php::call(', $code);
     }
 
+    public function testExternalObjectContracts(): void
+    {
+        $code = $this->translate(<<<'PHP'
+function probe(?Item $maybe, BoxedItem $box): void {
+    $created = new BoxedItem($maybe);
+    acceptItem(item: $maybe);
+    $box->store($maybe);
+    BoxedItem::set($maybe);
+    $a = fetchItem();
+    $b = $box->read();
+    $c = BoxedItem::get();
+    $d = optionalItem($maybe);
+}
+PHP, <<<'PHP'
+#[Native] class Item {}
+#[Native] function acceptItem(Item $item): void {}
+#[Native] function fetchItem(): Item {}
+#[Native] function optionalItem(?Item $item): ?Item {}
+#[Native, CxxInclude(["<string>"])]
+class BoxedItem {
+    #[CxxType("std::string")] private $label;
+    public function __construct(Item $item) {}
+    public function store(Item $item): void {}
+    public static function set(Item $item): void {}
+    public function read(): Item {}
+    public static function get(): Item {}
+}
+PHP);
+        self::assertSame(4, substr_count($code, 'php::nativeRequireObject(maybe, "Item")'));
+        self::assertStringContainsString('php::nativeRequireObject(php_fetchitem(), "Item")', $code);
+        foreach (['read', 'get'] as $method) {
+            self::assertStringContainsString('php::nativeRequireObject(typephp_cxx_call("php_boxeditem::' . $method . '"', $code);
+        }
+        self::assertStringContainsString('php_optionalitem(maybe)', $code);
+        self::assertStringNotContainsString('nativeRequireObject(php_optionalitem(', $code);
+    }
+
+    public function testPhpBaseDispatchToExternalOverrideChecksConcreteContract(): void
+    {
+        global $translator;
+        $this->translate(<<<'PHP'
+#[Native] class BaseStore {
+    public function put(Item $item): bool { return false; }
+    public function read(): Item { return new Item(); }
+    public function maybe(?Item $item): ?Item { return null; }
+}
+PHP, <<<'PHP'
+#[Native] class Item {}
+#[Native] class Special extends BaseStore {
+    public function put(Item $item): bool {}
+    public function read(): Item {}
+    public function maybe(?Item $item): ?Item {}
+}
+PHP);
+        $runtime = new \ReflectionMethod($translator, 'genNativeObjectRuntimeDefinition');
+        $code = $runtime->invoke($translator, $translator->getClassDef('Special'));
+        self::assertStringContainsString('this->put(php::nativeRequireObject(item, "Item"))', $code);
+        self::assertStringContainsString('php::nativeRequireObject(typephp_cxx_call("php_special::read"', $code);
+        self::assertStringContainsString('return this->maybe(item);', $code);
+        self::assertStringNotContainsString('nativeRequireObject(typephp_cxx_call("php_special::maybe"', $code);
+    }
+
+    /** @dataProvider invalidNativeOverrides */
+    public function testRejectsIncompatibleNullableOverride(string $parent, string $child, bool $stub): void
+    {
+        $base = "#[Native] class Item {}\n#[Native] class BaseStore { $parent }";
+        $derived = "\n#[Native] class ChildStore extends BaseStore { $child }";
+        $this->expectException(TestError::class);
+        $this->expectExceptionMessage('must be compatible');
+        $this->translate($stub ? 'function main(): void {}' : $derived, $stub ? $base . $derived : $base);
+    }
+
+    public static function invalidNativeOverrides(): array
+    {
+        $cases = [];
+        foreach ([false, true] as $stub) {
+            $cases[] = ['public function put(?Item $v): void {}', 'public function put(Item $v): void {}', $stub];
+            $cases[] = ['public function get(): Item {}', $stub ? 'public function get(): ?Item {}' : 'public function get(): ?Item { return null; }', $stub];
+            $cases[] = ['public Item $item;', 'public ?Item $item;', $stub];
+            $cases[] = ['public static ?Item $item;', 'public static Item $item;', $stub];
+        }
+        return $cases;
+    }
+
     public function testNativeContainerParameterRequiresExactStubContract(): void
     {
         $this->expectException(TestError::class);

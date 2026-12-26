@@ -272,6 +272,8 @@ These checks cover the top-level type only. The C++ types in `.stub.php` and the
 
 ## 4. Lifetime and exception boundaries
 
+For calls from TypePHP into C++, `tpc` checks object arguments it cannot prove non-null before entering the external implementation, including constructor arguments. If a function or method declared to return `Item` returns `nullptr`, the caller immediately throws `Error`. Declare `?Item` in the stub if a null result is valid. These checks preserve the native pointer type. Direct calls between C++ implementations remain the provider’s responsibility.
+
 Sections 4.1 and 4.2 describe the lifetime of C++ Native Classes. The external call exception rules in Section 4.3 apply to both kinds of Native stub.
 
 ### 4.1 Construction and publication

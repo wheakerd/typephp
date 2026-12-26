@@ -1306,7 +1306,7 @@ trait AssignOpTrait
                 $this->fatalError($right, "Cannot assign value to native property `{$receiverClass}::\${$propertyName}`");
             }
             $value = $this->parseExprAsValue($right);
-            if ($this->isNativeEnum($def->class) && !$def->nullable) {
+            if (!$def->nullable && !$this->isNativeObjectExpressionKnownNonNull($right)) {
                 $value = $this->requireNativeValue($def->class, $value);
             }
             return $leftExpr . ' = ' . $value;
@@ -1853,6 +1853,11 @@ trait AssignOpTrait
             ) {
                 $expr = $this->convertIntExpr($expr);
             }
+            if ($def->nativeStorageType !== '' && $this->canUseNativePropertyAssignOp($def->type, $rightType, $op)) {
+                return $this->fixedWidthCompoundAssignment(
+                    $def->type, $def->nativeStorageType, $var, $this->removeAssignOp($op), $expr,
+                );
+            }
         }
         return $var . ' ' . $op . ' (' . $expr . ')';
     }
@@ -2043,7 +2048,8 @@ trait AssignOpTrait
             }
             $var = $this->parseWritableIdentifier($node->var);
             $rightExpr = (string) $this->parseIdentifier($node->expr);
-            $value = $this->emitDynamicBinaryOp($var, $rightExpr, $this->removeAssignOp($op));
+            $leftValue = $this->promoteNativeObjectPropertyValue($def, $var);
+            $value = $this->emitDynamicBinaryOp($leftValue, $rightExpr, $this->removeAssignOp($op));
             return $this->promoteNativeObjectPropertyValue($def,
                 $var . ' = ' . $this->convertExprFromType($def->type, $value));
         }
@@ -2073,11 +2079,30 @@ trait AssignOpTrait
             ? $def->type
             : $this->resolveNativePropertyRightStorageType($node->expr, $rightExpr, $rightType);
 
-        return $this->promoteNativeObjectPropertyValue(
-            $def,
-            $var . ' ' . $op . ' ('
-                . $this->convertNativePropertyWriteExpr($def->type, $effectiveRightType, $rightExpr) . ')',
-        );
+        $rightExpr = $this->convertNativePropertyWriteExpr($def->type, $effectiveRightType, $rightExpr);
+        if ($def->nativeStorageType !== '') {
+            return $this->fixedWidthCompoundAssignment(
+                $def->type, $def->nativeStorageType, $var, $this->removeAssignOp($op), $rightExpr,
+            );
+        }
+        return $var . ' ' . $op . ' (' . $rightExpr . ')';
+    }
+
+    /** Use the same arithmetic for fixed-width fields and Std elements. */
+    protected function fixedWidthCompoundAssignment(
+        string $type,
+        string $storage,
+        string $left,
+        string $op,
+        string $right,
+    ): string {
+        // Evaluate the RHS once before borrowing the slot. In particular, a uint64_t
+        // lvalue must not turn a negative divisor into an unsigned integer.
+        $rhs = $this->genTmpVarName();
+        $slot = $this->genTmpVarName();
+        $value = "static_cast<$type>($slot)";
+        return "([&]($type $rhs) { auto &$slot = $left; $slot = static_cast<$storage>($value $op $rhs); "
+            . "return $value; }($right))";
     }
 
     protected function resolveNativePropertyRightStorageType(Expr $right, string $rightExpr, string $rightExprType): string

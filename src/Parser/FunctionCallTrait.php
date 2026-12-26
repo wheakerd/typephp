@@ -663,7 +663,7 @@ trait FunctionCallTrait
                     if (!$expr->getAttribute(self::ATTR_MULTI_RETURN_IMPL, false)) {
                         $expr->setAttribute(self::ATTR_LOWERED_TYPE, $this->getNativeCallResultStorageType($functionDef));
                     }
-                    return $call;
+                    return $this->checkNativeStubResult($functionDef, $call);
                 } catch (PlaceHolder) {
                     return $this->genPlaceHolder($this->getLiteralString($resolvedTarget));
                 }
